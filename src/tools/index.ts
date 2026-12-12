@@ -138,7 +138,8 @@ export class WakatimeTools {
           }
           /* 配置只读态下清不掉凭证: 与 setCredential 同口径映射, 不把英文异常直出给模型/用户 */
           if (error instanceof ConfigReadOnlyError) return translate('credential.errConfigReadonly')
-          throw error
+          /* 其余异常(文件不可读, 锁超时等)同样落到本地化兜底 */
+          return translate('credential.errUnknownFailure')
         }
         /* 由环境变量提供的槽位清不掉: 其余槽位已清, 明确说明哪一槽仍生效 */
         if (skipped.length === 0) return translate('credential.cleared')
@@ -253,7 +254,8 @@ export class WakatimeTools {
   /* get: 返回全部配置; 凭证只报打码值, 不回显明文 */
   private async describeConfig(): Promise<string> {
     const config = this.options.runtimeConfig.get()
-    const status = await this.options.auth.getStatus()
+    /* 配置查询是纯读操作: 不做账号名解析, 免得一次 get 触发外呼并回写配置 */
+    const status = await this.options.auth.getStatus({ resolveAccount: false })
     /* 两槽各报打码值: 只看一个 credential 字段无法判断缺的是写入槽还是读取槽 */
     const credential = (slot: typeof status.write): string => (slot.configured
       ? ((slot.fromEnv ? translate('credential.fromEnv') + ' ' : '') + (slot.maskedSecret ?? '')).trim()

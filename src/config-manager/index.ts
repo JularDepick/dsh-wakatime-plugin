@@ -3,7 +3,7 @@
  * 作者: JularDepick
  *
  * 凭证与配置以 JSON 持久化于用户目录(默认 ~/.dsh/plugins/wakatime/config.json),
- * 目录与文件权限尽力收紧. 本地只保存一份 OAuth 凭证.
+ * 目录与文件权限尽力收紧. 本地按槽至多各保存一份凭证(写入槽 API Key + 读取槽 OAuth 令牌).
  * 同一数据目录可能被多个 dsh profile 进程同时写入, 因此:
  * - 写操作先抢文件锁, 持锁后重读磁盘并与本次写入按变更时刻合并;
  * - 写入走临时文件 + rename 原子替换;
@@ -205,6 +205,9 @@ export class ConfigManagerImpl implements ConfigManager {
       /* 纯读路径同样不归档: 归档会改文件名, 等于替新版本进程做了破坏性操作 */
       if (!this.readOnly) this.onError?.('[wakatime] config file structure version is newer than this plugin supports, running read-only')
       this.readOnly = true
+      /* 未来结构下的凭证不可信(用户可能已在更新版本里换过账号): 清掉内存基线,
+         让认证面按"未配置"处理, 心跳留在队列而不是按旧凭证推进别的账号 */
+      this.lastKnown = null
       this.mtime = mtime
       return null
     }

@@ -3,7 +3,7 @@
  * 作者: JularDepick
  *
  * 可个性化修改但不影响插件核心功能的参数统一隔离在本文件,
- * 便于开发者知悉和维护,详情同步登记于 AGENTS.md 设计细节段。
+ * 便于开发者知悉和维护,详情同步登记于 AGENTS.project.md 设计细节段。
  */
 
 /* 翻译文件相关 */
@@ -60,6 +60,15 @@ export const PUSH_BATCH_THRESHOLD = 20
 export const PUSH_BATCH_DIVISOR = 10
 /* 单条推送任务的最大尝试次数(含首次),耗尽后进入失败列表等待用户手动重试 */
 export const PUSH_TASK_MAX_ATTEMPTS = 3
+/* 连续可重试失败(5xx/网络/响应形状异常)达到该轮数即熔断: 长时间外部故障时,
+   3 次尝试预算会在十几分钟内把整条积压烧进失败列表, 再按上限丢弃, 心跳永久丢失.
+   熔断期间心跳只留在队列不消耗尝试次数, 冷却到期后自动恢复 */
+export const PUSH_FAILURE_BREAKER_THRESHOLD = 10
+/* 熔断冷却时长(毫秒): 到期后放一轮探测, 成功即复位 */
+export const PUSH_FAILURE_BREAKER_COOLDOWN_MS = 300_000
+/* 单轮推送内最多连续发送的批次数量: 积压高时把排水量抬到与生成速率同量级,
+   避免长 PTC 会话持续压住队列上限(每批仍受 bulk 条数上限约束) */
+export const PUSH_DRAIN_ROUNDS = 4
 /* 旧版独立快照文件名(仅供一次性迁移读取) */
 export const LEGACY_STATS_FILE_NAME = 'stats.json'
 export const LEGACY_HEARTBEAT_FILE_NAME = 'heartbeats.json'
@@ -221,6 +230,8 @@ export const CREDENTIAL_REJECT_LOG_INTERVAL_MS = 300_000
 export const IDLE_WAIT_MAX_ROUNDS = 3
 /* 等待在途推送结算的总时长上限(毫秒): 只限轮次时, 连续推送期间手动重试请求要挂到数分钟 */
 export const IDLE_WAIT_TIMEOUT_MS = 5_000
+/* 项目与分支检测的缓存条目上限: 长驻宿主下会话目录会持续累积, 超限按插入序淘汰最旧的 */
+export const PROJECT_CACHE_LIMIT = 256
 /* 手动同步(强制刷新)的自定请求头:强制刷新会驱动 host 向 WakaTime 外呼,
    无 Origin 的子资源请求(如 <img>)带不上自定头,故用它拦住跨站触发 */
 export const SYNC_FORCE_HEADER = 'x-dsh-wakatime-force'

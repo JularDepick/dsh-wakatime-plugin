@@ -179,6 +179,8 @@ export class LocalStore {
         this.writeBlocked = false
         this.blockedTransient = false
         this.legacy = null
+        /* 未来版本标记同样复位: canRestorePending 依赖它, 否则文件被删后本次运行仍不恢复队列 */
+        this.futureVersion = false
         this.mtime = null
         this.scheduleSave()
       }
@@ -214,6 +216,8 @@ export class LocalStore {
     this.writeBlocked = false
     this.blockedTransient = false
     this.legacy = null
+    /* 复权前的内存增量不会自行落盘: 补排一次, 否则要等下一次数据变更或卸载才写出 */
+    this.scheduleSave()
     return true
   }
 
@@ -388,6 +392,9 @@ export class LocalStore {
     /* 待迁移状态下一律不写盘: 迁移入口只靠"没有当前结构的数据文件"来发现旧数据,
        这里写出空的 v3 文件会让红字提示永久消失, 旧快照再也并进来 */
     if (this.legacy !== null) return false
+    /* 未来版本态同理: 每次统计变更都会走到这里, 不早退就变成每 2 秒抢一次锁、读一遍整文件、
+       刷一条同样的告警. 解除由 reloadOnce 在检测到文件回到可识别结构时完成 */
+    if (this.futureVersion) return false
     const dir = resolveConfigDir()
     const path = this.path()
     try {

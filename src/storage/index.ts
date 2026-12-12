@@ -26,9 +26,12 @@ export interface LockOptions {
   renewMs: number
 }
 
-/* 等待若干毫秒 */
+/* 等待若干毫秒(与其它定时等待一致: 不拖住宅主退出) */
 function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => { setTimeout(resolve, ms) })
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
 }
 
 /* 锁文件存活时长;不存在时返回 null */

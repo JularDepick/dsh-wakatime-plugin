@@ -89,7 +89,9 @@ export interface AuthManager {
   clearCredential(slot?: CredentialSlot): Promise<CredentialSlot[]>
   /* 凭证变更订阅 */
   onChange(listener: () => void): () => void
-  getStatus(): Promise<AuthStatus>
+  /* 状态查询: resolveAccount=false 时不做账号名解析(不联网、不回写配置),
+     供只需要凭证与打码值的只读面使用 */
+  getStatus(options?: { resolveAccount?: boolean }): Promise<AuthStatus>
   /* 用认证头拉取账号资料, 顺带验证凭证有效性 */
   fetchUserProfile(header: AuthHeader, signal?: AbortSignal): Promise<UserProfile>
 }

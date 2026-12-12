@@ -12,6 +12,10 @@
 
 import { CLOUD_SUMMARY_RANGE, SUMMARIES_PATH, SYNC_CACHE_TTL_MS, SYNC_MAX_RETRIES } from '../constants'
 import type { AuthManager } from '../auth'
+import { NotAuthenticatedError } from '../errors'
+import { WakaTimeError } from '../http'
+import type { ThrottleLogger } from '../log-throttle'
+import { warnThrottled } from '../log-throttle'
 import type { AuthHeader, HttpClient } from '../http'
 
 /* 云端 AI 聚合结果(summaries grand_total 的 AI 字段,7 天窗口) */
@@ -58,13 +62,29 @@ interface SyncCacheEntry {
   summary: CloudSummary
 }
 
+export type SyncFailure = 'unconfigured' | 'rejected' | 'failed'
+
 export class CloudSync {
   private cache: SyncCacheEntry | undefined
+  /* 最近一次失败的原因: 读取槽未配置 / 凭证被服务端拒绝 / 网络或上游失败 */
+  private failure: SyncFailure | undefined
 
   constructor(
     private readonly http: HttpClient,
     private readonly auth: AuthManager,
+    /* 最小日志面: 云端同步的任何失败都不影响交互, 但宿主日志里要留痕 */
+    private readonly logger?: ThrottleLogger,
   ) {}
+
+  /* 最近一次同步失败的原因(成功时为 undefined), 供小后端区分文案 */
+  lastFailure(): SyncFailure | undefined {
+    return this.failure
+  }
+
+  /* 丢弃进程内缓存(清除凭证后调用): 缓存条目持有产生它的凭证原文, 不应继续留在内存 */
+  reset(): void {
+    this.cache = undefined
+  }
 
   /* 拉取云端 AI 聚合;缓存窗口内直接复用;任何失败(未配置/网络/解析)均返回 null */
   async sync(options: SyncOptions = {}): Promise<CloudSummary | null> {
@@ -73,11 +93,15 @@ export class CloudSync {
     try {
       header = await this.auth.getReadAuthHeader()
       secret = (await this.auth.getReadSecret()) ?? ''
-    } catch {
-      /* 未配置凭证:与网络/云端异常同等待遇,静默失败 */
+    } catch (error) {
+      /* 读不到认证头有两种原因: 未配置(未认证)与凭证被拒(与上层同口径按用户可区分的文案呈现) */
+      this.failure = error instanceof NotAuthenticatedError ? 'unconfigured' : 'rejected'
       return null
     }
-    if (!secret) return null
+    if (!secret) {
+      this.failure = 'unconfigured'
+      return null
+    }
     const cached = this.cache
     if (
       cached !== undefined
@@ -96,7 +120,11 @@ export class CloudSync {
       )
       /* 只有"对象 + data 是数组"才算有效响应: 网关登录页或代理错误页可能返回 200 HTML,
          当成空数组会构造出全零成功快照并把已有云端聚合覆盖掉 */
-      if (typeof data !== 'object' || data === null || !Array.isArray((data as SummariesResponse).data)) return null
+      if (typeof data !== 'object' || data === null || !Array.isArray((data as SummariesResponse).data)) {
+        this.failure = 'failed'
+        warnThrottled(this.logger, 'sync-shape', '[wakatime] cloud summaries response has an unexpected shape; kept the previous snapshot')
+        return null
+      }
       const totals = (data as SummariesResponse).data ?? []
       const sum = (pick: (grand: GrandTotal) => number | null | undefined): number =>
         totals.reduce((acc, item) => acc + Math.max(0, pick(item?.grand_total ?? {}) ?? 0), 0)
@@ -110,9 +138,12 @@ export class CloudSync {
         promptEvents: sum((g) => g.ai_prompt_events_total),
       }
       this.cache = { secret, summary }
+      this.failure = undefined
       return summary
-    } catch {
-      /* 网络/云端异常:保留既有缓存供窗口内继续展示,本次返回失败 */
+    } catch (error) {
+      /* 网络/云端异常:保留既有缓存供窗口内继续展示,本次返回失败;原因写进宿主日志 */
+      warnThrottled(this.logger, 'sync-failed', '[wakatime] cloud summaries request failed: ' + String(error))
+      this.failure = error instanceof WakaTimeError && (error.status === 401 || error.status === 403) ? 'rejected' : 'failed'
       return null
     }
   }

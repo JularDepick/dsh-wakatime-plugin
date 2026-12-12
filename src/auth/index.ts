@@ -337,7 +337,7 @@ export class AuthManagerImpl implements AuthManager {
     return locked
   }
 
-  async getStatus(): Promise<AuthStatus> {
+  async getStatus(options: { resolveAccount?: boolean } = {}): Promise<AuthStatus> {
     const stored = await this.config()
     const writeSecret = await this.slotSecret('write')
     const readSecret = await this.slotSecret('read')
@@ -354,8 +354,9 @@ export class AuthManagerImpl implements AuthManager {
       sameAccount,
       ...(stored?.writeScope === undefined || write.fromEnv ? {} : { writeScope: stored.writeScope }),
     }
-    /* 账号名只依赖读取槽: 只配好读取槽时也解析出来, 让界面能显示"哪个账号已就位" */
-    if (readSecret === null) return base
+    /* 账号名只依赖读取槽: 只配好读取槽时也解析出来, 让界面能显示"哪个账号已就位".
+       只读面(如 wakatime_config 的 get)不需要账号名, 传 resolveAccount=false 可避免一次外呼 */
+    if (readSecret === null || options.resolveAccount === false) return base
     const username = await this.resolveUsername(stored)
     return username === undefined ? base : { ...base, username }
   }
@@ -440,6 +441,15 @@ export class AuthManagerImpl implements AuthManager {
 
   /* 读取并缓存配置;首次读取时由 config-manager 完成旧结构迁移 */
   private async config(): Promise<StoredConfig | null> {
+    /* 配置处于只读态(磁盘结构版本高于本插件支持版本): 内存里的旧凭证不再可信.
+       只清 config-manager 的基线不够 —— 本类另有一份缓存, 会在 refresh 返回 null 时保留,
+       结果进程继续用旧凭证把心跳推进一个用户可能已经切走的账号. 这里一并清空,
+       让状态面与推送闸门都按"未配置"处理(心跳留在队列, 恢复可识别结构后自动续传) */
+    if (this.configManager.isReadOnly()) {
+      this.stored = null
+      this.loaded = true
+      return null
+    }
     if (!this.loaded) {
       this.stored = await this.configManager.load()
       this.loaded = true

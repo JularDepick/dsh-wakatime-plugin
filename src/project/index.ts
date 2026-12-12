@@ -6,12 +6,13 @@
  * - 项目名:优先 Git 仓库根目录名(向上逐级查找),否则取采样目录 basename
  * - 分支名:解析 Git 头文件,支持 .git 目录、.git 文件(worktree/submodule
  *   的 gitdir 指向)与 worktree 的 commondir 间接层
- * 仓库定位按目录永久缓存,分支结果按头文件路径做 TTL 缓存,避免每个事件同步读盘。
+ * 仓库定位按目录缓存(命中仓库永久、未命中短 TTL),分支结果按头文件路径做 TTL 缓存;
+ * 两张缓存都有条目上限,长驻宿主下按插入序淘汰最旧的,避免单调增长。
  */
 
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
-import { BRANCH_CACHE_TTL_MS, GIT_DIR_NAME, GIT_ROOT_MAX_DEPTH, PROJECT_MISS_CACHE_TTL_MS } from '../constants'
+import { BRANCH_CACHE_TTL_MS, GIT_DIR_NAME, GIT_ROOT_MAX_DEPTH, PROJECT_CACHE_LIMIT, PROJECT_MISS_CACHE_TTL_MS } from '../constants'
 
 /* 一次采样的项目与分支 */
 export interface ProjectSample {
@@ -53,6 +54,7 @@ export class ProjectDetector {
     if (cached && now - cached.at < BRANCH_CACHE_TTL_MS) return cached.value
     const value = readBranch(location.headPath)
     this.branches.set(location.headPath, { value, at: now })
+    this.trimCache(this.branches)
     return value
   }
 
@@ -70,7 +72,17 @@ export class ProjectDetector {
     }
     const location = resolveGitLocation(cwd)
     this.locations.set(cwd, { location, at: now })
+    this.trimCache(this.locations)
     return location
+  }
+
+  /* 缓存上限: Map 按插入序淘汰最旧的一条, 与其它会话级映射同一口径 */
+  private trimCache(map: Map<string, unknown>): void {
+    while (map.size > PROJECT_CACHE_LIMIT) {
+      const oldest = map.keys().next().value
+      if (oldest === undefined) return
+      map.delete(oldest)
+    }
   }
 }
 
