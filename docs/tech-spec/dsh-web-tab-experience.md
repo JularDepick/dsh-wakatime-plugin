@@ -2,7 +2,7 @@
 
 > 面向 dsh 插件开发者: 总结外部插件为 dsh Web GUI 贡献 UI(尤其是新增 tab 页)的完整机制与落地要点.
 > 以会话区域「对话/轨迹」视图标签栏新增 tab 为实例,同样适用于「设置-插件」页等其他挂载点.
-> 机制基于官方仓库源码(见文末索引)与 0.2.0-rc.2, 0.2.1-rc.1, 0.2.1-rc.3, 0.2.1-rc.4, 0.2.1-rc.5, 0.2.2-rc.1, 0.2.2-rc.2, 0.2.2-rc.3, 0.2.2-rc.4, 0.2.2-rc.5 十个发布包核对;0.2.1 与 0.2.2 两条线的 rc.4/rc.5 声明层改动只落在本插件未使用的面(0.2.2-rc.4 只在 `dsh-llm` 增加 `CONTENT_REFUSED` 失败码, 本插件未消费;详见 AGENTS.md 开发经验「版本对齐」);本经验为静态总结,换版本时以对应发布包类型声明为准.
+> 机制基于官方仓库源码(见文末索引)与 0.2.0-rc.2,0.2.1-rc.1,0.2.1-rc.3,0.2.1-rc.4,0.2.1-rc.5,0.2.2-rc.1,0.2.2-rc.2,0.2.2-rc.3,0.2.2-rc.4,0.2.2-rc.5,0.3.0-rc.1 十一个发布包核对;插件 0.6.0 起支持区间为 0.2.2 至 0.3.0,0.2.0/0.2.1 两条线的核对记录仅作历史依据保留(对应的 `docs/dsh-dev-docs/` 快照已按区间清理,只留 0.3.0-rc.1);0.2.1 与 0.2.2 两条线的 rc.4/rc.5 声明层改动只落在本插件未使用的面(0.2.2-rc.4 只在 `dsh-llm` 增加 `CONTENT_REFUSED` 失败码,本插件未消费),0.3.0-rc.1 属跨线升级,客户端契约复核结论见下文「0.3.0-rc.1 的增量」(具体逐包比对过程记录在本地运行期文档中);本经验为静态总结,换版本时以对应发布包类型声明为准.
 
 ## 一 总体流程(五个步骤)
 
@@ -21,7 +21,7 @@
 | 槽名 | `conversation.view`(官方声明于 `@deepseek-ai/dsh-client-ui-conversation/client`) |
 | kind / scope | list / session |
 | 注册 options | `id`,`order`,`label`(可为 `() => string` 跟随语言) |
-| owner props | `inspectCall` / `viewRequest` / `openView` / `completeViewRequest`(0.2.1 起由 `inspect` / `onInspectDone` 改名, 跨视图检查交接, 可选, 不消费即可) |
+| owner props | `inspectCall` / `inspectRequest` / `viewRequest` / `openView` / `completeViewRequest`(0.2.1 起由 `inspect` / `onInspectDone` 改名,跨视图检查交接,可选,不消费即可;0.3.0 起新增 `inspectRequest`,且 `openView` 的第二参由 `string` 收窄为 `ConversationFocus`,只传槽名的旧写法仍成立) |
 | 组件 props | `PropsRuntime<'conversation.view'>`(含会话座位 sessionId/useSession/useSessions,**不强制使用**) |
 
 ### 注册代码(官方 ui-trajectory 同模式)
@@ -48,7 +48,7 @@ ctx.slots.inject('conversation.view', () => ctx.slots.register({
 
 ### 备选挂载点
 
-「设置-插件」页的 `settings.plugins.tab`(list/root,options id/order/label),类型声明在 `@deepseek-ai/dsh-client-ui-settings/client`.与 conversation.view 的注册代码完全同构,只换槽名.官方范例: `packages/client/ui-settings-plugins/src/client/index.ts`.
+设置页的 `settings.section`(list/root,owner `SettingsSectionOwnerProps`),类型声明在 `@deepseek-ai/dsh-client-ui-settings/client`.与 conversation.view 的注册代码完全同构,只换槽名.注意 0.2.x 时代的 `settings.plugins.tab` 在 0.3.0 已不存在: 设置面板与插件页都改为渲染 `settings.section` 条目(`settings.section.icon` 提供导航图标),按旧槽名注册会落在未声明槽上.
 
 ## 三 关键机制细节
 
@@ -68,7 +68,7 @@ ctx.slots.inject('conversation.view', () => ctx.slots.register({
 | define | `process.env.NODE_ENV` 与 `import.meta.env.MODE`(zustand 等内联库需要) |
 | CSS Modules | 自定义插件: lightningcss 编译 `.module.css` 为 hashed classMap + 注入 `<style data-plugin>`(tsdown 自带 css 管线不处理,需虚拟 id 包装,后缀不能是 `.css`) |
 
-平台模块表(宿主冻结模块表中的 seed 词;0.2.0-rc.2 实测自 web-frontend bundle,自 0.1.5-rc.1 起未变: 旧版的 `dsh-client-web-react`/`dsh-client-ui-attachment`/`dsh-client-schema-form` 已移除,新增 `dsh-client-store`/`dsh-client-ui-dockkit`;0.2.1-rc.1 在此表基础上又追加 `zod` 与 `@tanstack/react-virtual` 两个 seed,是超集,原表成员全部保留):
+平台模块表(0.3.0 起官方称「共享基座」,即外壳冻结模块表加上 immediately 层的应答;0.2.0-rc.2 实测自 web-frontend bundle,自 0.1.5-rc.1 起未变: 旧版的 `dsh-client-web-react`/`dsh-client-ui-attachment`/`dsh-client-schema-form` 已移除,新增 `dsh-client-store`/`dsh-client-ui-dockkit`;0.2.1-rc.1 在此表基础上又追加 `zod` 与 `@tanstack/react-virtual` 两个 seed,是超集,原表成员全部保留;0.3.0-rc.1 把基座拆成三层: 外壳冻结表只剩 `@deepseek-ai/cordis`/`zod`/`@deepseek-ai/dsh-client-store`,react 家族改由 `ui-react` 以 immediately 层的 `provides` 应答(`react`/`react/jsx-runtime`/`react-dom`/`react-dom/client`/`@tanstack/react-virtual`),`ui-slots`/`ui-primitives`/`ui-dockkit` 各自以 immediately 层应答自己的包名,下列九个词仍是基座成员):
 
 ```
 react, react/jsx-runtime, react-dom, react-dom/client, @deepseek-ai/cordis,
@@ -86,13 +86,14 @@ react, react/jsx-runtime, react-dom, react-dom/client, @deepseek-ai/cordis,
 >
 > 0.2.1-rc.3 的增量(实测无影响): 平台模块表与 `/client` 子路径契约未变(本插件 client 产物只 require `react` 与 `react/jsx-runtime`,两者始终在表内);七个宿主包中六个只改 `package.json` 的版本与依赖版本字段,声明层逐字节未变;`dsh-client-ui-conversation` 是唯一有实质声明改动的包,新增 `conversation.session.header.views.actions` 槽(scope root,owner `ConversationViewActionsOwnerProps`)与 `view-pins` 声明,header 注入面增加 `entryPins`/`entryActions`/`setPinned`,`ConversationSessionHeaderSlotProps` 随之改写,但 `conversation.view` 的 kind/scope/owner 三行逐字未变,不消费 header 面的标签页不受影响;`cordis` 与 `schemastery` 逐字节相同.
 >
-> 0.2.2-rc.1 的增量(清单比对 + 指向新版 `.d.ts` 的类型探针, 0 错误): 平台模块表与 `/client` 子路径契约未变(本插件 client 产物只 require `react` 与 `react/jsx-runtime`);八个宿主包把 `cordis` peer 由 `~4.0.5` 抬到 `~4.1.0`,`dsh-tools`/`dsh-llm`/`dsh-client-locale`/`dsh-client-ui-conversation` 与 `@deepseek-ai/dsh` 五处把 `schemastery` 依赖由 `~3.18.5` 抬到 `~3.19.0`(`dsh-session`/`ui-renderer`/`ui-slots` 两版都没有该字段);四个 client 包的 `exports` 键与值逐字节未变;`dsh-tools` 删除 `./types` 导出并新增 `./pipeline`,`@deepseek-ai/dsh` 新增 `engines.node >=24.9.0`. 结论来自 npm 清单与 `exports` 表比对, 换版本时仍应以该版本发布包的类型声明复核.
+> 0.2.2-rc.1 的增量(清单比对 + 指向新版 `.d.ts` 的类型探针,0 错误): 平台模块表与 `/client` 子路径契约未变(本插件 client 产物只 require `react` 与 `react/jsx-runtime`);八个宿主包把 `cordis` peer 由 `~4.0.5` 抬到 `~4.1.0`,`dsh-tools`/`dsh-llm`/`dsh-client-locale`/`dsh-client-ui-conversation` 与 `@deepseek-ai/dsh` 五处把 `schemastery` 依赖由 `~3.18.5` 抬到 `~3.19.0`(`dsh-session`/`ui-renderer`/`ui-slots` 两版都没有该字段);四个 client 包的 `exports` 键与值逐字节未变;`dsh-tools` 删除 `./types` 导出并新增 `./pipeline`,`@deepseek-ai/dsh` 新增 `engines.node >=24.9.0`. 结论来自 npm 清单与 `exports` 表比对,换版本时仍应以该版本发布包的类型声明复核.
 
-> 0.2.2-rc.2 的增量(清单比对 + 以 rc.2 类型闭包替换 `node_modules` 后对本插件 `src/` 跑 `tsc --noEmit`, 0 错误): 四个 client 包的 `exports` 键与值, `engines` 字段与 rc.1 逐字节相同; 声明层新增 `ui-slots` 的 `hoc` 槽种类(`SlotKind` 增列, 连带 `HocKeysOf`/`HocRenderOpts`/`HocShare`), `conversation.hero.frame`(hoc)槽与 `ComposerBarOwnerProps.occurrence`(改为必填), `conversation.view` 槽声明逐行未变, 本插件不消费 composer/hero 面故不受影响; `ui-settings` 的 `openSettings` 加可选 `sectionId`; `dsh-client-locale` 的声明层零改动(仅 `lib/client.js` 与清单变化); 打包面新增 `src/` 与 sourcemap 发布(`@deepseek-ai/dsh` 另把整个 `docs/` 打进包), 不影响 import 面. 平台模块表未重新测量(前端 bundle 不随 npm 包发布), 但 rc.2 官方 client 产物仍以 `react`/`react/jsx-runtime` 为外部依赖, 本插件 client 面的 external 无需变化.
+> 0.2.2-rc.2 的增量(清单比对 + 以 rc.2 类型闭包替换 `node_modules` 后对本插件 `src/` 跑 `tsc --noEmit`,0 错误): 四个 client 包的 `exports` 键与值,`engines` 字段与 rc.1 逐字节相同; 声明层新增 `ui-slots` 的 `hoc` 槽种类(`SlotKind` 增列,连带 `HocKeysOf`/`HocRenderOpts`/`HocShare`),`conversation.hero.frame`(hoc)槽与 `ComposerBarOwnerProps.occurrence`(改为必填),`conversation.view` 槽声明逐行未变,本插件不消费 composer/hero 面故不受影响; `ui-settings` 的 `openSettings` 加可选 `sectionId`; `dsh-client-locale` 的声明层零改动(仅 `lib/client.js` 与清单变化); 打包面新增 `src/` 与 sourcemap 发布(`@deepseek-ai/dsh` 另把整个 `docs/` 打进包),不影响 import 面. 平台模块表未重新测量(前端 bundle 不随 npm 包发布),但 rc.2 官方 client 产物仍以 `react`/`react/jsx-runtime` 为外部依赖,本插件 client 面的 external 无需变化.
 
-> 0.2.2-rc.3 的增量(逐文件 SHA-256 比对, 无影响): 七个宿主包与 `@deepseek-ai/dsh` 除 `package.json` 外逐字节相同, 声明层的 `exports`/`engines`/peer 与 `lib/types` 零改动; 唯一实质增量是启动器清单新增实验包 `@deepseek-ai/dsh-deepseek-chat-import` 依赖与其 `ctx.deepseekChatImport` 服务(`capability-seams`/`config-catalog`/`subsystems/persistence` 三份生成文档同步), 本插件不消费该面. rc.3 属纯版本对齐, 平台模块表与 `/client` 子路径契约无需重新测量, 追加支持只改包清单.
+> 0.2.2-rc.3 的增量(逐文件 SHA-256 比对,无影响): 七个宿主包与 `@deepseek-ai/dsh` 除 `package.json` 外逐字节相同,声明层的 `exports`/`engines`/peer 与 `lib/types` 零改动; 唯一实质增量是启动器清单新增实验包 `@deepseek-ai/dsh-deepseek-chat-import` 依赖与其 `ctx.deepseekChatImport` 服务(`capability-seams`/`config-catalog`/`subsystems/persistence` 三份生成文档同步),本插件不消费该面. rc.3 属纯版本对齐,平台模块表与 `/client` 子路径契约无需重新测量,追加支持只改包清单.
 
-> 0.2.2-rc.4 与 0.2.2-rc.5 的增量(逐文件 SHA-256 比对, 无影响): 七个宿主包与 `@deepseek-ai/dsh` 从 rc.3 到 rc.5 的 `exports`/`engines`/`main`/`types` 与 `lib/**` 除 `dsh-llm` 新增 `CONTENT_REFUSED` 失败码外逐字节相同, 启动器兼容判定与 `includePrerelease` 用法未变, `@deepseek-ai/dsh` 只更新 `docs/` 与依赖 pin, 故两个版本与 rc.3 行为一致(详见 AGENTS.md 开发经验「版本对齐」)
+> 0.3.0-rc.1 的增量(跨线升级,以发布包源码复核): 模块系统本体换到 `@deepseek-ai/dsh-client-modules`,页面契约随之变化但插件的注册形式没变 —— 包仍以 `window.__ModuleLoader__.load({ id, factory })` 注册 factory(清单 `DshClientModuleManifest`,可选 `meta`/`deps`/`provides`),只登记不执行,首次 import 才物化;共享基座见上文平台模块表,基座之外的模块请求必须写进 `dsh.client.external` 否则组合阶段拒绝;`dsh.client` 清单结构(`inject`/`platform`)未变,新增可选的 `immediately` 层级(要求注册早于其他 bundle,一般插件不要用).样式安装多了一条官方通道: 注册时带 `meta: () => ({ stylesheets: { <包内路径>: { text: (ctx) => css } } })`,由 renderer 按模块记录安装(元素带 `data-plugin` 与 `data-path`),卸载/替换时随之回收;0.2.2 的模块系统没有 `meta`,支持区间横跨两线时只能继续用产物自注入 `<style data-plugin>`,待区间下界升到 0.3.0 以后再迁移.槽相关声明未变: `conversation.view` 仍是 list/session(`owner` 仍为 `ConvViewOwnerProps`),`ctx.slots.register/inject` 与 `ctx.locale.register/bind` 签名未变,`dsh-client-ui-slots` 改为 `.` 与 `./client` 双入口(两者 types 指向同一 `.d.ts`,既有 `declare module '@deepseek-ai/dsh-client-ui-slots'` 增强仍然生效);前端基座升级到 React 19,只用 hooks 的组件无需改动,但 external 列表保持 `react`/`react/jsx-runtime` 即可,不要内联 React.实验性的按包隔离(`__unstable_enable_client_isolation`)会让样式表被作用域化,自注入的 `<style>` 不参与该机制 —— 类名已由 CSS Modules 哈希隔离,且不依赖插槽 DOM 层级,样式隔离开启时自注入样式仍按全局规则生效;但脚本隔离(script 与 scriptandstyle)下 bundle 在专属 iframe 内执行,自注入样式到不了主文档,此时标签页会失去样式,本包不应在脚本隔离下启用,属已知取舍.
+> 0.2.2-rc.4 与 0.2.2-rc.5 的增量(逐文件 SHA-256 比对,无影响): 七个宿主包与 `@deepseek-ai/dsh` 从 rc.3 到 rc.5 的 `exports`/`engines`/`main`/`types` 与 `lib/**` 除 `dsh-llm` 新增 `CONTENT_REFUSED` 失败码外逐字节相同,启动器兼容判定与 `includePrerelease` 用法未变,`@deepseek-ai/dsh` 只更新 `docs/` 与依赖 pin,故两个版本与 rc.3 行为一致(具体逐包比对过程记录在本地运行期文档中)
 
 ### 2. 跨插件协作纪律(构建期 purity 门强制)
 
@@ -102,7 +103,7 @@ react, react/jsx-runtime, react-dom, react-dom/client, @deepseek-ai/cordis,
 
 ### 3. slot 系统(注册 = 声明 + 授权)
 
-- 组件 props 是四 shares 交集: `PropsRuntime<K>`(SlotMap owner + 框架座位)+ `PropsRenderSlots<S>`(children 渲染权)+ `PropsStore<H>`(store 座位)+ 注册时 `inject` 返回的业务面;声明 `locale` 时另有 `t` 座位
+- 组件 props 是 shares 交集: `PropsRuntime<K>`(SlotMap owner + 框架座位)+ `PropsRenderSlots<S>`(children 渲染权)+ `PropsRenderFactories<S>`(Factory 渲染权,0.1.7 起加入)+ `PropsStore<H>`(store 座位)+ 注册时 `inject` 返回的业务面;声明 `locale` 时另有 `t` 座位
 - 无 children 的组件直接 `PropsRuntime<'槽名'>` 即可(注册点类型会自动校验)
 - `ctx.slots.inject('槽名', factory)` 等待他人声明的槽;factory 返回 register 的 disposer(可 yield 多个)
 
@@ -132,7 +133,7 @@ react, react/jsx-runtime, react-dom, react-dom/client, @deepseek-ai/cordis,
 1. **随页面滚(照官方 chat tab)**: 根元素自备 `padding:16px calc(var(--dsh-composer-side-clearance) + 16px)`,内容列 `width:100%;max-width:var(--dsh-chat-content-width);margin:0 auto`,不设 `data-conversation-composer-overlay`;
 2. **整页盒 + 内部滚动(照官方 trajectory tab)**: 根元素加 `data-conversation-composer-overlay` 属性,自备 `width/height:100%` + `background:var(--dsw-alias-bg-layer-1)` + `overflow:hidden`,滚动容器底部留 `calc(var(--dsh-composer-height,152px) + 16px)`.
 
-> 变体: 不需要阅读型版心时,路线 1 可再放宽为**铺满**, 不设内容列 `max-width`,只留上下内边距 `12px`/`24px`, 左右留白落在内容包裹层上并按 `clamp(12px, 6cqi, 60px)` 自适应(不再使用 `--dsh-composer-side-clearance`), 让内容铺满 viewArea;信息层级改由分区标题 + `0.5px` 分隔线组织,不再自建卡片材质(本仓库 wakatime 标签页即此路线,战绩区用独立表格呈现).放弃内容列宽后要注意窄窗口下列宽的收敛: 表格用 `table-layout:fixed` + `colgroup` 比例,长文本列允许换行,避免出现横向滚动.
+> 变体: 不需要阅读型版心时,路线 1 可再放宽为**铺满**,不设内容列 `max-width`,只留上下内边距 `12px`/`24px`,左右留白落在内容包裹层上并按 `clamp(12px, 6cqi, 60px)` 自适应(不再使用 `--dsh-composer-side-clearance`),让内容铺满 viewArea;信息层级改由分区标题 + `0.5px` 分隔线组织,不再自建卡片材质(本仓库 wakatime 标签页即此路线,战绩区用独立表格呈现).放弃内容列宽后要注意窄窗口下列宽的收敛: 表格用 `table-layout:fixed` + `colgroup` 比例,长文本列允许换行,避免出现横向滚动.
 
 ### 官方控件与版式范式(可照抄)
 
@@ -152,7 +153,7 @@ react, react/jsx-runtime, react-dom, react-dom/client, @deepseek-ai/cordis,
 | 焦点环 | 统一 `outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary))`;`--dsw-focus-ring-color` 在指针模态下为 `transparent`,故**不要硬画 2px 蓝色 outline**(会在指针模态也绘制) |
 | Toast | 顶部居中 `top:40px;left:50%;translateX(-50%)`,`z-index:1100`,`pointer-events:none`,`max-width:min(640px,100vw - 48px)`,`padding:12px 16px`,`radius-lg`,`background:toast-bg` + `color:toast-label`(两种主题都是深色面),`box-shadow:shadow-lv3`;入场 160ms,停留 3000ms,淡出 1000ms |
 
-> 官方 Toast 经 `createPortal` 挂到 `document.body`;随包开发守则禁止插件写 `document.body`.折中: 在组件内渲染 `position:fixed` 元素并照抄其 CSS, 固定的定位语境仍是视口,视觉与官方一致,且不违反守则. Toast 也是「不用浏览器原生弹窗」规范的落地形态.
+> 官方 Toast 经 `createPortal` 挂到 `document.body`;随包开发守则禁止插件写 `document.body`.折中: 在组件内渲染 `position:fixed` 元素并照抄其 CSS,固定的定位语境仍是视口,视觉与官方一致,且不违反守则. Toast 也是「不用浏览器原生弹窗」规范的落地形态.
 
 ### 样式 token 事实(权威来源与已知坑)
 
@@ -176,14 +177,14 @@ react, react/jsx-runtime, react-dom, react-dom/client, @deepseek-ai/cordis,
 
 1. **不需要新增 patch 行**: client 发现机制按 loader 条目(现有插件行)扫描,插件行同时是 host 插件与 client 条目;不要写成 `xxx/client` 子路径行
 2. **client.js 缺失 = web profile 启动失败**: 激活期扫描发现 `exports["./client"]` 指向的文件不存在会聚合抛错;必须构建产出后再启动
-3. **官方仓库快照与发布包版本可能不同**: 源码快照版本往往低于发布包;核对发布包类型与快照源码在所用 API 上的一致性或差异,换版本时务必以发布包类型为准(0.1.1-rc.2→0.1.5-rc.1 实测: client 上下文/`ctx.slots` 声明来源/平台模块表均有变化,见上;0.1.5-rc.1→0.1.7-rc.2 实测三者均未变,但 slot 系统新增 Factory 机制与 `conversation.view` 的 owner props 变更;0.1.7-rc.2→0.2.0-rc.2 实测三者与 slot 声明均未变,注意官方 `docs/user/develop/` 两版逐字节相同,**不可**作为升级安全依据,须对比发布包 `lib/types` 声明并跑类型检查/构建/冒烟测试;0.2.0-rc.2→0.2.1-rc.1 实测平台模块表为超集(新增 `zod`/`@tanstack/react-virtual`),`/client` 子路径导出与 slot 声明仍逐行未变,新增的宿主 release 标识与 `engines.dsh` 均不影响既有 client 产物;0.2.1-rc.1→0.2.1-rc.3 实测七个宿主包只改版本字段,`dsh-client-ui-conversation` 新增 header 面声明(`conversation.session.header.views.actions` 槽与 `setPinned` 注入)但 `conversation.view` 槽声明逐行未变, 不消费 header 面的插件不受影响;0.2.1-rc.3→0.2.2-rc.1 实测平台模块表与 `/client` 子路径契约,四个 client 包的 `exports` 键值均逐字节未变, 只抬了 cordis/schemastery 依赖版本并新增 `engines.node >=24.9.0`, 见下文第 89 行的类型探针结论;0.2.1-rc.3→0.2.2-rc.2 实测 `conversation.view` 槽声明仍逐行未变, 新增的 `hoc` 槽种类与 `conversation.hero.frame` 槽属纯增量, 不消费 composer/hero 面的插件不受影响, 见上文 rc.2 结论)
+3. **官方仓库快照与发布包版本可能不同**: 源码快照版本往往低于发布包;核对发布包类型与快照源码在所用 API 上的一致性或差异,换版本时务必以发布包类型为准(0.1.1-rc.2→0.1.5-rc.1 实测: client 上下文/`ctx.slots` 声明来源/平台模块表均有变化,见上;0.1.5-rc.1→0.1.7-rc.2 实测三者均未变,但 slot 系统新增 Factory 机制与 `conversation.view` 的 owner props 变更;0.1.7-rc.2→0.2.0-rc.2 实测三者与 slot 声明均未变,注意官方 `docs/user/develop/` 两版逐字节相同,**不可**作为升级安全依据,须对比发布包 `lib/types` 声明并跑类型检查/构建/冒烟测试;0.2.0-rc.2→0.2.1-rc.1 实测平台模块表为超集(新增 `zod`/`@tanstack/react-virtual`),`/client` 子路径导出与 slot 声明仍逐行未变,新增的宿主 release 标识与 `engines.dsh` 均不影响既有 client 产物;0.2.1-rc.1→0.2.1-rc.3 实测七个宿主包只改版本字段,`dsh-client-ui-conversation` 新增 header 面声明(`conversation.session.header.views.actions` 槽与 `setPinned` 注入)但 `conversation.view` 槽声明逐行未变,不消费 header 面的插件不受影响;0.2.1-rc.3→0.2.2-rc.1 实测平台模块表与 `/client` 子路径契约,四个 client 包的 `exports` 键值均逐字节未变,只抬了 cordis/schemastery 依赖版本并新增 `engines.node >=24.9.0`,见下文第 89 行的类型探针结论;0.2.1-rc.3→0.2.2-rc.2 实测 `conversation.view` 槽声明仍逐行未变,新增的 `hoc` 槽种类与 `conversation.hero.frame` 槽属纯增量,不消费 composer/hero 面的插件不受影响,见上文 rc.2 结论)
 4. **CSS Modules 需要 lightningcss**: tsdown 不内置该管线,官方用自定义插件(虚拟 id + lightningcss transform);不想要 CSS 文件时可用内联样式规避
 5. **样式纪律**: 使用已定义的语义 token,不写死颜色;写 `var(--dsw-*)` 前在主题 CSS 里确认该 token 存在(未定义时整条声明静默失效,实例: `--dsw-alias-border-l` 应为 `border-l1`..`border-l4`);产品文案用界面语言;**表格/select 文本居中属本仓库前端规范,与官方表格左对齐不同,两者冲突时按项目规范执行**;不用浏览器原生弹窗与原生二次确认
 6. **pnpm 无 TTY 会 abort**: package.json 描述符变更后需 `CI=true pnpm install`;typecheck/build 也建议 `CI=true` 前缀
-7. **次要视图优先用 tab 内互斥渲染,而不是浮层**: tab 内的次要视图(如配置表单)首选「同一 tab 内互斥渲染」, 一个 `useState` 开关 + `aria-expanded`/`aria-controls` 即可切换内容,布局天然受宿主约束,不用处理遮罩点击,层级与整屏遮挡;`position: fixed` 遮罩浮层(组件内渲染,不写 `document.body`,不用浏览器原生弹窗)只在确实需要悬浮于页面之上时使用.键盘收起(如 ESC 切回主视图)用 `window` **捕获阶段**监听 `keydown`,命中时 `stopPropagation()` 阻断宿主同时响应;被切走的一侧若有元素持有焦点,切回后把焦点还给入口按钮(切换按钮自身常驻时无需额外处理打开方向)
+7. **次要视图优先用 tab 内互斥渲染,而不是浮层**: tab 内的次要视图(如配置表单)首选「同一 tab 内互斥渲染」,一个 `useState` 开关 + `aria-expanded`/`aria-controls` 即可切换内容,布局天然受宿主约束,不用处理遮罩点击,层级与整屏遮挡;`position: fixed` 遮罩浮层(组件内渲染,不写 `document.body`,不用浏览器原生弹窗)只在确实需要悬浮于页面之上时使用.键盘收起(如 ESC 切回主视图)用 `window` **捕获阶段**监听 `keydown`,命中时 `stopPropagation()` 阻断宿主同时响应;被切走的一侧若有元素持有焦点,切回后把焦点还给入口按钮(切换按钮自身常驻时无需额外处理打开方向)
 8. **tab 内容必须自适应宿主宽度变化**: 宿主会话区域带一个宽度手柄,拖动它会改变对话区域(以及 tab 内容)的可用宽度,因此 tab 内容不能假设宽度固定,表格用百分比列宽 + `table-layout: fixed`,文本列在窄宽度下换行(`white-space: normal`,长串再加 `overflow-wrap: anywhere`)而不是截断成无意义片段,工具条/分区标题/输入行在放不下时 `flex-wrap` 换行而不是把控件压没.需要按宽度切换版式时优先用**容器查询**: 给内容列声明 `container-type: inline-size`(配 `container-name`),再用 `@container <name> (max-width: ...)` 重排列宽与留白,不必写 `window.resize` 监听.注意 `container-type` 隐含布局包含(`contain: layout`),会让该元素成为 `position: fixed` 后代的包含块,**查询容器只包内容列,不要包住 `position: fixed` 的提示层**(本仓库把提示层放在容器外侧的根元素下)
-9. **带横向内边距的包裹层必须显式 `box-sizing: border-box`**: 宿主没有全局 `box-sizing` 重置(实测 0.2.1-rc.3 全部宿主包内联 CSS 中,唯一形似全局重置的 `*{box-sizing:border-box}` 其实是 `.<card>_card,.<card>_card *` 作用域规则),因此 `width:100%` 叠加 `padding-inline` 的元素按默认 `content-box` 计算时,边框盒宽度 = 容器宽度 + 左右内边距之和,整块向两侧对称溢出,宿主 `.viewArea` 的 `overflow:hidden` 只裁掉溢出部分:视觉上左侧留白消失,右侧控件(工具条右端的切换按钮,分区标题行右端的同步按钮)被切掉一半.无头浏览器实测(容器 900px,`padding-inline` 解析为 54px): 未修复时内容包裹层宽 1008px,同步按钮落在 x=894.5~954(右越界 54px),补 `box-sizing: border-box` 后包裹层回到 900px,按钮落在 x=786.5~846 且左右留白对称.结论: 凡是同时写 `width:100%` 与横向 `padding`/`border` 的元素都要自带 `box-sizing: border-box`(本仓库 `.content` 属此列;`padding:0` 且 `border:none` 的 `.disclosureRow` 不受影响),不要指望宿主兜底;排查同类症状时优先用无头浏览器量 `getBoundingClientRect()` 与 `getComputedStyle().boxSizing`,而不是凭样式表推断
-10. **档位切换条滑块在浅色主题不可见(令牌同色冲突,非几何错误)**: 现象为切换后只有文字变色,选中项背景不动.根因在配色: 轨道取 `--dsw-alias-bg-layer-3`,滑块取 `--dsw-alias-bg-layer-1`,浅色主题下两者同为 `#fff`,对比度 1.00;深色主题下分别为 `#353638` 与 `#232324`,所以深色正常而浅色全瞎.排查要点: 先用无头浏览器读 `getComputedStyle().backgroundColor` 量出两套主题的真实解析值,再连同几何一起量,本例量得滑块宽 102 = 档位宽 102,滑块左缘与选中档位左缘偏差 0,证明 `width: calc((100% - 4px) / var(--segment-count))` 加 `transform: translateX(calc(var(--segment-index) * 100%))` 的平移数学本来就对(绝对定位子元素的百分比宽度相对**内边距盒**解析,`- 4px` 恰好抵掉轨道 `padding: 2px` 的两侧,`grid-auto-columns: 1fr` 在实测中确实等分,连 `Thousands`/`Ten thousands` 这种长短不一的文案也等宽);修法为轨道改 `--dsw-alias-interactive-bg-hover-solid`, 滑块改 `--dsw-alias-button-elevated-fill` 并加 `0.5px solid var(--dsw-alias-border-l3)` 与 `--dsw-shadow-lv2`,滑块同时补 `box-sizing: border-box`(承接第 9 条,免描边撑偏几何),实测修复后滑块对轨道对比度浅色 1.11, 深色 1.26,几何偏差仍为 0
+9. **带横向内边距的包裹层必须显式 `box-sizing: border-box`**: 宿主没有全局 `box-sizing` 重置(实测 0.2.1-rc.3 全部宿主包内联 CSS 中,唯一形似全局重置的 `*{box-sizing:border-box}` 其实是 `.<card>_card,.<card>_card *` 作用域规则),因此 `width:100%` 叠加 `padding-inline` 的元素按默认 `content-box` 计算时,边框盒宽度 = 容器宽度 + 左右内边距之和,整块向两侧对称溢出,宿主 `.viewArea` 的 `overflow:hidden` 只裁掉溢出部分: 视觉上左侧留白消失,右侧控件(工具条右端的切换按钮,分区标题行右端的同步按钮)被切掉一半.无头浏览器实测(容器 900px,`padding-inline` 解析为 54px): 未修复时内容包裹层宽 1008px,同步按钮落在 x=894.5~954(右越界 54px),补 `box-sizing: border-box` 后包裹层回到 900px,按钮落在 x=786.5~846 且左右留白对称.结论: 凡是同时写 `width:100%` 与横向 `padding`/`border` 的元素都要自带 `box-sizing: border-box`(本仓库 `.content` 属此列;`padding:0` 且 `border:none` 的 `.disclosureRow` 不受影响),不要指望宿主兜底;排查同类症状时优先用无头浏览器量 `getBoundingClientRect()` 与 `getComputedStyle().boxSizing`,而不是凭样式表推断
+10. **档位切换条滑块在浅色主题不可见(令牌同色冲突,非几何错误)**: 现象为切换后只有文字变色,选中项背景不动.根因在配色: 轨道取 `--dsw-alias-bg-layer-3`,滑块取 `--dsw-alias-bg-layer-1`,浅色主题下两者同为 `#fff`,对比度 1.00;深色主题下分别为 `#353638` 与 `#232324`,所以深色正常而浅色全瞎.排查要点: 先用无头浏览器读 `getComputedStyle().backgroundColor` 量出两套主题的真实解析值,再连同几何一起量,本例量得滑块宽 102 = 档位宽 102,滑块左缘与选中档位左缘偏差 0,证明 `width: calc((100% - 4px) / var(--segment-count))` 加 `transform: translateX(calc(var(--segment-index) * 100%))` 的平移数学本来就对(绝对定位子元素的百分比宽度相对**内边距盒**解析,`- 4px` 恰好抵掉轨道 `padding: 2px` 的两侧,`grid-auto-columns: 1fr` 在实测中确实等分,连 `Thousands`/`Ten thousands` 这种长短不一的文案也等宽);修法为轨道改 `--dsw-alias-interactive-bg-hover-solid`,滑块改 `--dsw-alias-button-elevated-fill` 并加 `0.5px solid var(--dsw-alias-border-l3)` 与 `--dsw-shadow-lv2`,滑块同时补 `box-sizing: border-box`(承接第 9 条,免描边撑偏几何),实测修复后滑块对轨道对比度浅色 1.11,深色 1.26,几何偏差仍为 0
 
 ## 六 参考文件索引(官方仓库)
 
@@ -195,7 +196,7 @@ react, react/jsx-runtime, react-dom, react-dom/client, @deepseek-ai/cordis,
 | `packages/client/ui-trajectory/src/client/index.ts` | 会话区域 tab 注册范例(conversation.view) |
 | `packages/client/ui-conversation/src/client/contract/slots.ts` | conversation.view 槽契约(类型家) |
 | `packages/client/ui-conversation/src/client/skeleton/ConversationSession.tsx` | tab 栏渲染与 renderSlot 调用(owner props) |
-| `packages/client/ui-settings-plugins/src/client/index.ts` | 设置页 tab/卡片注册范例(settings.plugins.tab / settings.plugin.item) |
+| `packages/client/ui-settings-plugins/src/client/index.ts` | 设置页分区注册范例(0.3.0 起为 settings.section;0.2.x 的 settings.plugins.tab 已不存在) |
 | `packages/client/ui-settings/src/client/contract/slots.ts` | settings 域 slot 契约(类型家) |
 | `packages/client/ui-slots/src/index.ts` | slots 核心类型(register/Props*/SlotMap) |
 | `packages/client/AGENTS.md` | client 包纪律(导出/ctx/props 四 shares) |
@@ -205,4 +206,4 @@ react, react/jsx-runtime, react-dom, react-dom/client, @deepseek-ai/cordis,
 | `packages/client/ui-chat/src/client/*`,`ui-trajectory/src/client/*` | 非 overlay 与 overlay 两条 tab 版式路线的官方实现 |
 | `packages/host/webserver/src/index.ts` | webserver 服务(register 路由扩展点) |
 
-> 本项目实例: dsh-wakatime-plugin 在会话区域注册 wakatime 标签页(conversation.view 槽,order 20),数据通道走 host webserver 路由(`/api/wakatime/*`),并注册 zh/en 字典跟随 dsh web 语言;版式走第四节第 1 条「随页面滚」路线的铺满变体(不设内容列最大宽度,不自建卡片,分区靠 `0.5px` 分隔线,战绩为指标名称/指标数值/备注三列表格(字号在官方字设基础上按单一旋钮整体放大 1.5 倍,行高由 30px 放宽到 40px;表格满格边框由配置项开关经 `data-bordered` 属性驱动:开启时改用分离边框模型让表格自身画外框并加圆角(折叠边框模型无法圆角),单元格只画内部横竖线,关闭时退回仅横向分隔线)),字设与配色取 profile 的 `--dsw-font-*`(strong 变体为 `<字号>-strong-<px>`)与 `--dsw-alias-*` 令牌,控件形态按第四节表格自行复制官方 primitives(开关为自制 `role="switch"` 按钮,二选一档位用自制滑块式 `role="radiogroup"` 切换条而非原生 `select`,折叠区用 `button` + `aria-expanded` 自制(与官方 DisclosureRow 形态一致,刻意不用原生 `details/summary`,以便控制行高, 箭头旋转与头部同排控件)),配置表单放在标签页右上角按钮切换出的配置视图里(与主视图互斥渲染,ESC 切回),顶部提示走组件内固定定位元素而非浏览器原生弹窗;相关项目细节见根目录 `AGENTS.md` 设计细节段.
+> 本项目实例: dsh-wakatime-plugin 在会话区域注册 wakatime 标签页(conversation.view 槽,order 20),数据通道走 host webserver 路由(`/api/wakatime/*`),并注册 zh/en 字典跟随 dsh web 语言;版式走第四节第 1 条「随页面滚」路线的铺满变体(不设内容列最大宽度,不自建卡片,分区靠 `0.5px` 分隔线,战绩为指标名称/指标数值/备注三列表格(字号在官方字设基础上按单一旋钮整体放大 1.5 倍,行高由 30px 放宽到 40px;表格满格边框由配置项开关经 `data-bordered` 属性驱动: 开启时改用分离边框模型让表格自身画外框并加圆角(折叠边框模型无法圆角),单元格只画内部横竖线,关闭时退回仅横向分隔线)),字设与配色取 profile 的 `--dsw-font-*`(strong 变体为 `<字号>-strong-<px>`)与 `--dsw-alias-*` 令牌,控件形态按第四节表格自行复制官方 primitives(开关为自制 `role="switch"` 按钮,二选一档位用自制滑块式 `role="radiogroup"` 切换条而非原生 `select`,折叠区用 `button` + `aria-expanded` 自制(与官方 DisclosureRow 形态一致,刻意不用原生 `details/summary`,以便控制行高,箭头旋转与头部同排控件)),配置表单放在标签页右上角按钮切换出的配置视图里(与主视图互斥渲染,ESC 切回),顶部提示走组件内固定定位元素而非浏览器原生弹窗;相关项目细节见根目录 `AGENTS.md` 设计细节段.
