@@ -92,7 +92,7 @@ export function apply(ctx: Context, config: ConfigType) {
   const stats = new StatsTracker({ onChange: (totals) => { store.setStats(totals) } })
   const project = new ProjectDetector()
   const collector = new SessionEventCollector({ heartbeat, stats, project, logger: pluginLogger })
-  const cloudSync = new CloudSync(http, auth)
+  const cloudSync = new CloudSync(http, auth, pluginLogger)
   const resolveStats = () => resolveStatsView(store.snapshot())
   const tools = new WakatimeTools({
     auth,
@@ -112,6 +112,8 @@ export function apply(ctx: Context, config: ConfigType) {
     await storeReady
     /* 凭证换过就把"被服务端拒绝"的运行态清掉: 否则队列为空时修好凭证后横幅会一直挂着 */
     heartbeat.resetTransmissionState()
+    /* 进程内同步缓存持有旧凭证原文, 换/清凭证后一并丢弃 */
+    cloudSync.reset()
     store.setCloud(null)
     const data = await cloudSync.sync({ force: true })
     if (data !== null) {
@@ -120,12 +122,30 @@ export function apply(ctx: Context, config: ConfigType) {
     }
   }
 
-  /* 推送一轮: 定时上报关闭时不自动推送(心跳留在队列, 重新开启后继续) */
+  /* 推送一轮: 定时上报关闭时不自动推送(心跳留在队列, 重新开启后继续);
+     定时器与非 await 调用点统一走 void 调用, 故把异常收在这里, 避免未处理的 rejection */
   const pushOnce = async (): Promise<void> => {
     await storeReady
     if (!runtimeConfig.get().reportEnabled) return
     await heartbeat.push()
   }
+
+  /* 安全包装: 任何非预期异常(令牌提供方抛错等)只留痕, 不冒泡成未处理 rejection */
+  const pushSafely = (): void => {
+    pushOnce().catch((error: unknown) => {
+      logger?.warn?.(`[wakatime] push round failed: ${String(error)}`)
+    })
+  }
+
+  /* 卸载: 先把实时数据与待发送状态写回存储, 再写盘(顺序有依赖, 放在同一个 effect 内);
+     清理函数返回 Promise, 由框架 await 后再结束卸载, 避免落盘进行中进程已退出.
+     必须在本文件里最早注册: Cordis 按注册逆序清理, 最早注册的最后执行, 采集监听与
+     两个定时器那时已被摘除, 不会在快照之后再入队(否则那几条心跳只存在于内存) */
+  ctx.effect(() => async () => {
+    store.setStats(stats.drain())
+    store.setPending(heartbeat.pendingState())
+    await store.flush()
+  })
 
   /* 事件采集: 监听器为效果, 卸载自动移除 */
   collector.attach(ctx)
@@ -146,7 +166,7 @@ export function apply(ctx: Context, config: ConfigType) {
     /* NaN 会穿透 Math.min/Math.max 变成 NaN, setInterval(NaN) 退化成 1ms: 先按有限数判定再夹上下界 */
     const seconds = Number.isFinite(requested) ? Math.min(REPORT_INTERVAL_MAX_SECONDS, Math.max(1, requested)) : REPORT_INTERVAL_MAX_SECONDS
     const intervalMs = seconds * 1000
-    reportTimer = setInterval(() => { void pushOnce() }, intervalMs)
+    reportTimer = setInterval(() => { pushSafely() }, intervalMs)
     /* 定时器不持有事件循环: 宿主退出时不因插件定时器而多等一轮 */
     reportTimer.unref?.()
   }
@@ -183,14 +203,18 @@ export function apply(ctx: Context, config: ConfigType) {
     store.save()
   }
   /* 载入完成(成功或失败)后才放开推送 */
-  void Promise.all([restoreStore().catch(() => { /* 载入失败已在内部静默降级 */ }), restoreConfig])
+  void Promise.all([restoreStore().catch((error: unknown) => {
+    /* 载入失败时本进程只读运行(store.ready 未置位, 后续不写盘): 必须留痕,
+       否则界面显示全 0 而宿主日志与状态面都看不出原因 */
+    logger?.warn?.('[wakatime] failed to restore local data: ' + String(error))
+  }), restoreConfig])
     .finally(() => { markStoreReady() })
 
   /* 首轮推送 + 定时推送循环; 待发送队列补推独立定时(留出重试节奏) */
   ctx.effect(() => {
     scheduleReport()
-    void pushOnce()
-    const offlineTimer = setInterval(() => { void pushOnce() }, OFFLINE_FLUSH_INTERVAL_MS)
+    pushSafely()
+    const offlineTimer = setInterval(() => { pushSafely() }, OFFLINE_FLUSH_INTERVAL_MS)
     offlineTimer.unref?.()
     return () => {
       disposed = true
@@ -199,13 +223,6 @@ export function apply(ctx: Context, config: ConfigType) {
     }
   })
 
-  /* 卸载: 先把实时数据与待发送状态写回存储, 再写盘(顺序有依赖, 放在同一个 effect 内);
-     清理函数返回 Promise, 由框架 await 后再结束卸载, 避免落盘进行中进程已退出 */
-  ctx.effect(() => async () => {
-    store.setStats(stats.drain())
-    store.setPending(heartbeat.pendingState())
-    await store.flush()
-  })
 
   /* Web UI 路由(小后端; web profile 提供 webserver 服务时挂载) */
   /* 迁移旧版数据: 写盘由 LocalStore 完成, 这里把旧战绩与旧待发队列回灌运行时,

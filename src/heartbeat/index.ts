@@ -31,6 +31,9 @@ import {
   PUSH_BATCH_THRESHOLD,
   CREDENTIAL_REJECT_LOG_INTERVAL_MS,
   PUSH_TASK_MAX_ATTEMPTS,
+  PUSH_DRAIN_ROUNDS,
+  PUSH_FAILURE_BREAKER_COOLDOWN_MS,
+  PUSH_FAILURE_BREAKER_THRESHOLD,
   REPORT_LOG_LIMIT,
   IDLE_WAIT_MAX_ROUNDS,
   IDLE_WAIT_TIMEOUT_MS,
@@ -96,6 +99,12 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
   private inFlightBatch: PendingHeartbeatEntry[] = []
   /* 上次"凭证被拒"记录时刻:凭证持续失效时按间隔节流, 避免刷满上报记录 */
   private lastRejectLoggedAt = 0
+  /* 连续可重试失败轮数与熔断到期时刻(见 PUSH_FAILURE_BREAKER_*): 长时间外部故障时保护积压与尝试预算 */
+  private retryableFailureStreak = 0
+  private breakerOpenUntil = 0
+  /* 降级态: 熔断一旦触发就置位, 期间可重试失败不再消耗单条尝试预算;
+     这样才能真正避免"长时间外部故障把整条积压烧进失败列表", 推送成功即复位 */
+  private degraded = false
   /* 最近一次推送成功的时刻:从未成功为 null, 状态接口据此区分"从没上报成功"与"暂时积压" */
   private lastSuccessAt: number | null = null
   /* 凭证被拒的运行态: 凭证一直无效时界面与工具面据此提示, 而不是只留一条节流日志 */
@@ -155,10 +164,22 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
   async push(): Promise<boolean> {
     if (!this.options.enabled) return false
     if (this.pushing) return false
+    /* 熔断期间不发起推送: 积压留在队列且不消耗尝试次数, 冷却到期后放一轮探测 */
+    if (Date.now() < this.breakerOpenUntil) return false
     const size = this.batchSize()
     if (size === 0) return false
     this.pushing = true
-    const task = this.deliverBatch(size)
+    const task = (async () => {
+      /* 积压高时在同一轮里连续发多批: 每批仍受 bulk 条数上限约束,
+         把排水量抬到与长 PTC 会话的生成速率同量级, 避免队列长期贴着上限被压缩 */
+      for (let round = 0; round < PUSH_DRAIN_ROUNDS; round += 1) {
+        const next = this.batchSize()
+        if (next === 0) break
+        await this.deliverBatch(next)
+        /* 熔断刚被触发, 或凭证被拒: 这一轮不必再试, 交给下一次定时轮 */
+        if (Date.now() < this.breakerOpenUntil) break
+      }
+    })()
     this.inFlight = task
     try {
       await task
@@ -199,6 +220,7 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
       if (failures.length > 0 && failures.length < batch.length) {
         /* 部分成功: 服务端确实收到了一部分, 状态面的"最近成功时刻"要跟着更新 */
         this.lastSuccessAt = Date.now()
+        this.notePushSuccess()
       }
       if (failures.length === 0) {
         this.singleBatch = false
@@ -206,6 +228,7 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
         this.lastRejectLoggedAt = 0
         this.credentialRejected = null
         this.lastSuccessAt = Date.now()
+        this.notePushSuccess()
         this.appendBatchReport({ kind: 'batch', count: batch.length, ok: true, ...detailOf(batch) })
         this.log('info', `[wakatime] pushed ${batch.length} heartbeats`)
         return
@@ -221,7 +244,7 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
         this.credentialRejected = null
       }
       for (const { entry, error } of retryable) {
-        const attempts = entry.attempts + 1
+        const attempts = this.degraded && !isTerminalError(error) ? entry.attempts : entry.attempts + 1
         if (isTerminalError(error) || attempts >= PUSH_TASK_MAX_ATTEMPTS) {
           this.appendFailedTask({ ...entry, attempts }, error.message)
         } else {
@@ -231,6 +254,8 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
       if (retryable.length > 0) {
         const reason = retryable[0]?.error.message ?? 'unknown'
         this.appendBatchReport({ kind: 'batch', count: retryable.length, ok: false, error: reason, ...detailOf(retryable.map((item) => item.entry)) })
+        /* 部分成功说明链路是通的, 不计熔断; 只有整批都没送达才累计 */
+        if (retryable.length === batch.length) this.noteRetryableFailure()
         this.log('warn', `[wakatime] push partially failed: ${retryable.length}/${batch.length} heartbeats rejected: ${reason}`)
       }
       if (rateLimited.length > 0) {
@@ -308,7 +333,7 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
       }
       const terminal = isTerminalError(error)
       for (const entry of batch) {
-        const attempts = entry.attempts + 1
+        const attempts = this.degraded && !terminal ? entry.attempts : entry.attempts + 1
         if (terminal || attempts >= PUSH_TASK_MAX_ATTEMPTS) {
           this.appendFailedTask({ ...entry, attempts }, message)
         } else {
@@ -317,12 +342,33 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
       }
       this.appendBatchReport({ kind: 'batch', count: batch.length, ok: false, error: message, ...detailOf(batch) })
       this.log('warn', `[wakatime] push failed (${terminal ? 'terminal' : 'retryable'}): ${message}`)
+      /* 只在整批都是可重试失败时计熔断: 终态失败已按条进失败列表, 不该拦后续推送 */
+      if (!terminal) this.noteRetryableFailure()
     } finally {
       /* 批次已结算: 成功则条目确实不再需要, 失败则已按分类回队或进失败列表 */
       this.inFlightBatch = []
       this.compressIfNeeded()
       this.notifyPending()
     }
+  }
+
+  /* 记一次可重试失败: 连续达到阈值即熔断一段时间, 期间 push() 不发起请求.
+     典型场景是外部服务长时间 5xx 或网络中断: 不熔断时每轮都会消耗一次单条尝试预算,
+     十几分钟内整条积压就会全部进入失败列表, 之后新心跳还会被上限丢弃 */
+  private noteRetryableFailure(): void {
+    this.retryableFailureStreak += 1
+    if (this.retryableFailureStreak < PUSH_FAILURE_BREAKER_THRESHOLD) return
+    this.breakerOpenUntil = Date.now() + PUSH_FAILURE_BREAKER_COOLDOWN_MS
+    this.retryableFailureStreak = 0
+    this.degraded = true
+    this.log('warn', `[wakatime] push keeps failing, pausing for ${Math.round(PUSH_FAILURE_BREAKER_COOLDOWN_MS / 1000)}s; heartbeats stay queued`)
+  }
+
+  /* 成功送达后复位熔断: 链路已恢复, 之前的连续失败计数不再有意义 */
+  private notePushSuccess(): void {
+    this.retryableFailureStreak = 0
+    this.breakerOpenUntil = 0
+    this.degraded = false
   }
 
   /* 手动重试一条失败任务:移回队尾并重置尝试次数,原失败记录标记为已重试 */
