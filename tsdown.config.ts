@@ -15,10 +15,13 @@ import { basename, dirname, relative, resolve as resolvePath } from 'node:path'
 import { defineConfig } from 'tsdown'
 import { transform } from 'lightningcss'
 
-/* 浏览器平台模块:宿主冻结模块表中的 seed 词(0.2.0-rc.2 实测自 web-frontend
-   bundle,自 0.1.5-rc.1 起未变:新增 dsh-client-store/dsh-client-ui-dockkit,
-   移除 web-react/ui-attachment/schema-form;0.2.1-rc.1 在此基础上又新增 zod 与
-   @tanstack/react-virtual,本插件未使用,故列表保持不变),client 产物以此为 external */
+/* 浏览器平台模块:共享基座(= 外壳冻结模块表 + immediately 层应答)里的词,
+   client 产物以此为 external。0.3.0-rc.1 复核:外壳冻结表为 cordis/zod/
+   dsh-client-store(见 web-frontend 的 staticModules),react 家族由 ui-react
+   的 provides 应答(react、react/jsx-runtime、react-dom、react-dom/client、
+   @tanstack/react-virtual),ui-slots/ui-primitives/ui-dockkit 各自以
+   immediately 层应答自己的包名。本插件只用到下列 9 个,其余基座词(如 zod、
+   @tanstack/react-virtual)未使用,故不入表 */
 const PLATFORM_MODULES = [
   'react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', '@deepseek-ai/cordis',
   '@deepseek-ai/dsh-client-store',
