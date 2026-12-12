@@ -9,6 +9,8 @@
  * - assistant/message:以 AI 编码类别入队主心跳(携带 Token 用量与提示词字符增量),
  *   并结算该步思考时长
  * - tool/call:以调试类别入队轻量心跳
+ * - tool/ptc-dispatch(PTC 模式):PTC 程序内的工具调用按同一口径入队调试心跳
+ *   (该事件 0.2.2 线已存在, 0.3.0 起由默认预设启用 PTC, 故在 0.3.0 上更常见)
  * 心跳一律入队本地缓冲,由定时器批量上报(不事件即发)。
  * 每项数据都经 readers.ts 读取:官方能力优先,自实现兜底(见该文件说明)。
  */
@@ -18,7 +20,8 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { AI_SESSION_GLOBAL_ID, HEARTBEAT_CATEGORY_AI, HEARTBEAT_CATEGORY_TOOL, PROMPT_TOKEN_ESTIMATE_DIVISOR, STEP_TIMING_LIMIT, STEP_TIMING_MAX_AGE_MS } from '../constants'
 import type { Heartbeat } from '../heartbeat'
 import { machineName, userAgent } from '../useragent'
-import { readFirstTokenTime, readPromptLength, readUsage } from './readers'
+import { readFirstTokenTime, readPromptLength, readPtcDispatch, readUsage } from './readers'
+import { warnThrottled } from '../log-throttle'
 import type { CollectorOptions } from './types'
 
 /* 提示词 Token 估算:字符数 ÷ 系数(官方无 tokenizer 与估算能力,恒为自实现口径) */
@@ -73,6 +76,31 @@ export class SessionEventCollector {
     })
   }
 
+  /* 工具心跳: 一次工具调用(含 PTC 子调用)记一次调用数并入队一条调试类别心跳.
+     工具名缺失(旧日志或第三方事件)时整条忽略, 不把 `tool:undefined` 发进用户报表 */
+  private recordToolCall(session: Session, eventTime: number, toolName: string): void {
+    if (typeof toolName !== 'string' || toolName === '') {
+      warnThrottled(this.options.logger, 'tool-name', '[wakatime] tool event carries no usable tool name; skipping this call')
+      return
+    }
+    this.options.stats.recordToolCall(session.id)
+    /* 项目与分支采样基准:会话工作目录(缺省回退宿主进程 cwd) */
+    const project = this.options.project.detect(session.header.cwd)
+    const heartbeat: Heartbeat = {
+      entity: `tool:${toolName}`,
+      type: 'app',
+      /* 官方字段是整数 UNIX 秒: 取整到秒, 与同账号取证写探测心跳的口径一致 */
+      time: Math.floor(eventTime / 1000),
+      category: HEARTBEAT_CATEGORY_TOOL,
+      project: project.project,
+      branch: project.branch,
+      ai_session: AI_SESSION_GLOBAL_ID,
+      machine_name: machineName(),
+      user_agent: userAgent(),
+    }
+    this.options.heartbeat.enqueue(heartbeat)
+  }
+
   private handle(session: Session, event: SessionEvent): void {
     /* 采集面不能把异常抛回宿主的 session/event 分发链:
        旧格式恢复或第三方扩展事件都可能让读取器抛错, 一条坏事件不该中断其它监听者 */
@@ -122,7 +150,7 @@ export class SessionEventCollector {
         break
       }
       case 'assistant/message': {
-        const usage = readUsage(event)
+        const usage = readUsage(event, this.options.logger)
         const promptLength = this.promptLengths.get(session.id) ?? 0
         this.options.stats.recordAssistant(session.id, usage, promptLength)
         /* 结算该步思考时长(首 token − 步骤开始):0.1.5 起 assistant/chunk
@@ -167,27 +195,17 @@ export class SessionEventCollector {
         break
       }
       case 'tool/call': {
-        this.options.stats.recordToolCall(session.id)
-        /* 项目与分支采样基准:会话工作目录(缺省回退宿主进程 cwd) */
-        const project = this.options.project.detect(session.header.cwd)
-        const heartbeat: Heartbeat = {
-          entity: `tool:${event.data.name}`,
-          type: 'app',
-          /* 同上: 取整到秒, 与同账号取证写探测心跳的口径一致 */
-          time: Math.floor(event.time / 1000),
-          category: HEARTBEAT_CATEGORY_TOOL,
-          project: project.project,
-          branch: project.branch,
-          ai_session: AI_SESSION_GLOBAL_ID,
-          machine_name: machineName(),
-          user_agent: userAgent(),
-        }
-        this.options.heartbeat.enqueue(heartbeat)
+        this.recordToolCall(session, event.time, event.data.name)
         break
       }
-      default:
-        /* 其余事件类型不参与采集 */
+      default: {
+        /* PTC 子调用: PTC 程序内的工具调用落 tool/ptc-dispatch(0.2.2 线已存在该事件,
+           0.3.0 起默认预设启用 PTC), 与 tool/call 同样按工具心跳计价,
+           否则 PTC 会话里的工具活动整体漏记 */
+        const ptc = readPtcDispatch(event, this.options.logger)
+        if (ptc !== undefined) this.recordToolCall(session, event.time, ptc.name)
         break
+      }
     }
   }
 }
