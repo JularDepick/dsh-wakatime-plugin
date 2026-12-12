@@ -1,18 +1,24 @@
-# 依赖
+# Agent Runtime
+# AGENTS.md 与 version.index.md 自项目初始化起即入库(见项目信息文档「文档入库策略」), 不作为忽略项
+AGENTS.project.md
+
+# temporary
+temp/
+tmp/
+.agent/
+.agents/
+.skills/
+
+# build & release
+build/
+dist/
+release/
+releases/
+*.tgz
+
+# dependencies
 node_modules/
 .pnpm-store/
 
-# 构建产物
-dist/
-release/
-*.tgz
-
-# 临时与缓存(Agent 临时脚本/报告、npm 缓存重定向等)
-temp/
-
-# 版本文档(占用规则 v*-*.md,见 AGENTS.md 守则)
+# docs for some versions
 v*-*.md
-
-# Agent Runtime(.agent*/ 已覆盖 .agent/ 与 .agents/)
-.skills/
-.agent*/
