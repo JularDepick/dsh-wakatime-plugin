@@ -82,6 +82,7 @@ export type WakatimeKey =
   | 'cloud.failed'
   | 'cloud.errNoCredential'
   | 'cloud.errFailed'
+  | 'cloud.errRejected'
   | 'cloud.range'
   | 'logs.title'
   | 'logs.expand'
@@ -217,6 +218,7 @@ export const zh: WakatimeDict = {
   'cloud.failed': '同步失败',
   'cloud.errNoCredential': '同步失败: 读取槽未配置 OAuth 令牌',
   'cloud.errFailed': '同步失败: 网络或服务端异常',
+  'cloud.errRejected': '同步失败: 读取槽凭证被服务端拒绝',
   'cloud.range': '近 7 天',
   'logs.title': '上报记录',
   'logs.expand': '展开上报记录',
@@ -236,7 +238,7 @@ export const zh: WakatimeDict = {
   'logs.errCredential': '凭证失效或权限不足',
   'logs.errNetwork': '网络或服务端异常',
   'logs.errPayload': '上报被服务端拒绝(载荷或端点不被接受)',
-  'logs.errRateLimit': '被 WakaTime 限流, 该批已进入失败列表, 可在失败行手动重试',
+  'logs.errRateLimit': '被 WakaTime 限流, 该批已回到队列等待自动重试',
   'logs.errUnknown': '其它错误',
   'status.rejectedShort': '上报被拒',
   'status.rejectedTitle': '心跳上报被服务端拒绝',
@@ -329,7 +331,7 @@ export const en: WakatimeDict = {
   'credential.saveFailed': 'Failed to save the credential',
   'stats.title': 'Agent collaboration stats',
   'stats.promptChars': 'Prompt characters',
-  'stats.promptEstimate': '≈ {n} tokens',
+  'stats.promptEstimate': '≈ {n} token(s)',
   'stats.tokenPerSecond': '{n} token/s',
   'stats.thinking': 'Model thinking time',
   'stats.outputTokens': 'Output TOKEN total',
@@ -351,6 +353,7 @@ export const en: WakatimeDict = {
   'cloud.failed': 'Sync failed',
   'cloud.errNoCredential': 'Sync failed: the read slot has no OAuth token',
   'cloud.errFailed': 'Sync failed: network or upstream error',
+  'cloud.errRejected': 'Sync failed: the read slot credential was rejected',
   'cloud.range': 'Last 7 days',
   'logs.title': 'Report log',
   'logs.expand': 'Expand report log',
@@ -370,7 +373,7 @@ export const en: WakatimeDict = {
   'logs.errCredential': 'Credential rejected or lacking permission',
   'logs.errNetwork': 'Network or upstream error',
   'logs.errPayload': 'Rejected by the server (payload or endpoint not accepted)',
-  'logs.errRateLimit': 'Rate limited by WakaTime; this batch moved to the failed list and can be retried manually',
+  'logs.errRateLimit': 'Rate limited by WakaTime; this batch went back to the queue for an automatic retry',
   'logs.errUnknown': 'Other error',
   'status.rejectedShort': 'Push rejected',
   'status.rejectedTitle': 'Heartbeat pushes are rejected by the server',

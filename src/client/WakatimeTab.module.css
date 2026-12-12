@@ -3,7 +3,7 @@
  * 作者: JularDepick
  *
  * 视觉基准为 dsh web 官方界面:内容直接铺在 tab 根元素下,不再自建卡片,
- * 左右内边距固定为 60px(单一旋钮 --wakatime-tab-inline-padding),
+ * 左右内边距随内容列宽度自适应: clamp(12px, 6cqi, 60px)(上限旋钮 --wakatime-tab-inline-padding),
  * 不做内容列最大宽度约束;
  * 分区之间用 0.5px 分隔线区分。
  * 宽度自适应:内容列声明为容器(container-type: inline-size),宿主拖动宽度手柄

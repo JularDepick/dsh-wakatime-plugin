@@ -8,7 +8,9 @@
  * 3. [meta] 的 for 等于 package.json 版本, lang 与文件名匹配, endtime 形如 yyyy-MM-dd HH:mm:ss+HH:mm;
  * 4. 中英值的 {占位符} 集合一致;
  * 5. 浏览器字典 zh/en 与 WakatimeKey 联合三方一致;
- * 6. 遍历 src 下所有 .ts 里的 translate('...'), 与 ini 做双向差集(缺失与死键都要报).
+ * 6. 遍历 src 下所有 .ts/.tsx 里的 translate('...') 与 t('...'), 与 ini/字典做双向差集(缺失与死键都要报);
+ * 7. 动态键(非字面量)一律报错, 否则字面量扫描会静默失效;
+ * 8. src/translation 下每份语言 ini 都必须出现在 tsdown 的复制清单里.
  */
 
 import { readFileSync, readdirSync, statSync } from 'node:fs'
@@ -107,8 +109,8 @@ for (const [file, parsed, lang] of [['zh-CN.ini', zh, 'zh-CN'], ['en-US.ini', en
   diffKeys(new Set(META_KEYS), new Set(parsed.meta.keys()), file + ' meta', file + ' meta')
 }
 
-/* 英文侧残留中文是最容易漏的错译形态: 值里出现 CJK 即报 */
-const CJK = /[\u4e00-\u9fff]/
+/* 英文侧残留中文或全角标点是最容易漏的错译形态: 值里出现 CJK 或全角/中日韩符号区即报 */
+const CJK = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/
 for (const [key, value] of en.entries) if (CJK.test(value)) problems.push('en-US.ini: CJK text in value of ' + key)
 
 for (const [key, value] of zh.entries) {
@@ -141,6 +143,21 @@ for (const file of walk('src')) {
   for (const m of text.matchAll(/translate\(\s*['"]([^'"]+)['"]\s*\)/g)) used.add(m[1])
   if (file.startsWith('src/client/')) {
     for (const m of text.matchAll(/\bt\(\s*['"]([^'"]+)['"]\s*\)/g)) clientUsed.add(m[1])
+  }
+  /* 动态键(拼接/变量/三元)会让上面的字面量扫描静默失效: 直接报错, 由维护者改成字面量或补映射表 */
+  for (const m of text.matchAll(/(?<![\w.])(?:translate|t)\(\s*([^'"\s])/g)) {
+    const line = text.slice(0, m.index).split('\n').length
+    problems.push(file + ':' + line + ': dynamic i18n key (' + m[1] + '...); use a string literal')
+  }
+}
+
+/* 翻译文件必须进入构建复制清单: 漏加时产物缺该语言, 宿主文案整体退化为键名 */
+const tsdownConfig = readFileSync('tsdown.config.ts', 'utf8')
+const copyBlock = tsdownConfig.slice(tsdownConfig.indexOf('copy:'), tsdownConfig.indexOf(']', tsdownConfig.indexOf('copy:')))
+for (const name of readdirSync('src/translation')) {
+  if (!name.endsWith('.ini') || name.startsWith('.')) continue
+  if (!copyBlock.includes(name)) {
+    problems.push('src/translation/' + name + ': not listed in tsdown.config.ts copy (product would miss this language)')
   }
 }
 for (const key of clientUsed) if (!declared.has(key)) problems.push('client t() key missing from WakatimeKey: ' + key)

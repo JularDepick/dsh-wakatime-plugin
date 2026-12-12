@@ -197,9 +197,13 @@ export function WakatimeTab({ t }: WakatimeTabProps) {
       })
       .catch((error: unknown) => {
         const code = error instanceof Error ? error.message : ''
-        /* 只读态与凭证被拒是两种原因, 不能都说成"清除失败, 请稍后重试" */
+        /* 只读态, 落盘失败与凭证被拒是不同原因, 不能都说成"清除失败, 请稍后重试" */
         if (code === 'config_readonly') {
           setNotice({ kind: 'error', text: t('credential.errConfigReadonly') })
+          return
+        }
+        if (code === 'persist_failed') {
+          setNotice({ kind: 'error', text: t('credential.errPersistFailed') })
           return
         }
         setNotice({
@@ -231,7 +235,9 @@ export function WakatimeTab({ t }: WakatimeTabProps) {
           setSyncError(undefined)
         } else {
           setCloudState('error')
-          setSyncError(result.error === 'credential not configured' ? t('cloud.errNoCredential') : t('cloud.errFailed'))
+          setSyncError(result.error === 'credential not configured'
+            ? t('cloud.errNoCredential')
+            : result.error === 'credential rejected' ? t('cloud.errRejected') : t('cloud.errFailed'))
         }
       })
       .catch(() => {
@@ -342,7 +348,7 @@ export function WakatimeTab({ t }: WakatimeTabProps) {
         /* 已有数据时刷新失败也要让用户看见, 否则会以为界面是最新的 */
         if (data !== null) setNotice({ kind: 'error', text: t('state.loadFailed') })
       })
-    fetch(LOGS_PATH, { cache: 'no-store' })
+    fetch(LOGS_PATH, { cache: 'no-store', headers: { [SYNC_CLIENT_HEADER]: '1' } })
       .then(async (response) => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
         const body = await response.json()
@@ -368,9 +374,9 @@ export function WakatimeTab({ t }: WakatimeTabProps) {
        会让同一批心跳在横幅上显示"上报被拒"却在记录行显示"其它错误", 两处口径矛盾 */
     if (/scope|permission|forbidden|unauthor|credential|api key|token|401|403/i.test(error)) return t('logs.errCredential')
     /* 服务端对载荷类错误的原文形如 "WakaTime API responded with status 422"; 不映射会把英文直出到中文界面 */
-    /* 429 是限流而不是载荷问题: 单列一条文案, 否则持续限流耗尽重试后会误导成端点不被接受 */
+    /* 429 是限流而不是载荷问题: 单列一条文案(引擎对 429 只回队列轮转且不计尝试次数), 否则会被误当成端点不被接受 */
     if (/status 429|rate limit/i.test(error)) return t('logs.errRateLimit')
-    if (/non-JSON/i.test(error) || /status (400|404|422)/i.test(error)) return t('logs.errPayload')
+    if (/non-JSON/i.test(error) || /status (400|404|413|422)/i.test(error)) return t('logs.errPayload')
     if (/network|timeout|ENOTFOUND|ECONN|fetch failed|5\d\d|^HTTP \d{3}$/i.test(error)) return t('logs.errNetwork')
     return t('logs.errUnknown')
   }
@@ -414,7 +420,7 @@ export function WakatimeTab({ t }: WakatimeTabProps) {
         const message = (error as Error).message
         const text = message === 'config_readonly'
           ? t('config.errReadonly')
-          : `${t('config.saveFailed')}: ${message}`
+          : t('config.saveFailed') + transportSuffix(message)
         setNotice({ kind: 'error', text })
         /* 写入失败:重新拉取状态,使草稿回到服务端已生效的值 */
         pendingPatch.current.delete(key)

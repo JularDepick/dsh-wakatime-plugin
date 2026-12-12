@@ -124,7 +124,12 @@ export function attachWebUi(ctx: Context, deps: WebUiDeps): void {
       deps.logger?.warn?.('[wakatime] failed to register web routes: ' + reason)
       return
     }
-    disposeRoutes = () => { for (const dispose of disposers) dispose() }
+    disposeRoutes = () => {
+      for (const dispose of disposers) {
+        /* 与注册回滚同口径: 单个 disposer 抛错不能跳过其余路由的摘除 */
+        try { dispose() } catch { /* 已摘除或宿主已销毁 */ }
+      }
+    }
   }
 
   registerRoutes()
@@ -211,6 +216,11 @@ async function handleConfig(req: IncomingMessage, res: ServerResponse, deps: Web
   }
   const patch = sanitizePatch(payload)
   if (!patch) {
+    writeJson(res, 400, { ok: false, error: 'invalid config patch' })
+    return
+  }
+  /* 空补丁直接拒绝: 放过去会推进 settingsUpdatedAt, 文件缺失时还会顺手新建一份 config.json */
+  if (Object.keys(patch).length === 0) {
     writeJson(res, 400, { ok: false, error: 'invalid config patch' })
     return
   }
@@ -358,6 +368,12 @@ async function handleLogs(req: IncomingMessage, res: ServerResponse, deps: WebUi
     methodNotAllowed(res)
     return
   }
+  /* 与同步/状态路由同口径: 该路由会按 mtime 重载磁盘视图并可能排落盘, 要求客户端标识头,
+     跨站 <img>/<script> 带不了自定义头, 会在预检阶段被拦下 */
+  if (req.headers[SYNC_CLIENT_HEADER] !== '1') {
+    writeJson(res, 403, { ok: false, error: 'client header required' })
+    return
+  }
   /* 其它 profile 进程的上报记录也并进来:先按 mtime 同步磁盘, 再与进程内记录按 id 合并 */
   await deps.store.reloadIfChanged()
   const local = deps.heartbeat.pendingState()
@@ -461,10 +477,13 @@ async function handleSync(req: IncomingMessage, res: ServerResponse, deps: WebUi
     return
   }
   const status = await deps.auth.getStatus()
-  writeJson(res, 200, {
-    ok: false,
-    error: status.configured ? 'sync failed (network or upstream error)' : 'credential not configured',
-  } satisfies WebSyncResponse)
+  /* 三种失败要能区分: 读取槽未配置 / 读取槽被服务端拒绝 / 网络或上游失败.
+     只按 status.read.configured 二分会把"令牌失效"误报成网络问题 */
+  const failure = deps.sync.lastFailure()
+  const error = failure === 'unconfigured' || (failure === undefined && !status.read.configured)
+    ? 'credential not configured'
+    : failure === 'rejected' ? 'credential rejected' : 'sync failed (network or upstream error)'
+  writeJson(res, 200, { ok: false, error } satisfies WebSyncResponse)
 }
 
 /* 迁移检测到的旧版数据: 由界面上的红字提示触发; 成功后返回迁移后的战绩视图 */
@@ -566,9 +585,12 @@ function readBody(req: IncomingMessage): Promise<string> {
       settled = true
       finish()
     }
+    let bytes = 0
     req.on('data', (chunk: Buffer) => {
+      bytes += chunk.length
       data += chunk.toString('utf8')
-      if (data.length > BODY_LIMIT) {
+      /* 按字节判定: 按字符串长度计会让多字节请求体实际允许到数倍上限 */
+      if (bytes > BODY_LIMIT) {
         /* 超限后停止收集但继续把剩余数据读掉丢弃: 直接 destroy 会让 413 响应写不回去,
            客户端只能看到 ECONNRESET; 边读边丢则响应能正常送达, 连接也不会悬挂 */
         req.removeAllListeners('data')
