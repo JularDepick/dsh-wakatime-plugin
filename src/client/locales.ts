@@ -137,6 +137,7 @@ export type WakatimeKey =
   | 'config.groupDiagnostics'
   | 'config.saveFailed'
   | 'config.errReadonly'
+  | 'config.invalidValue'
   | 'action.refresh'
   | 'state.loading'
   | 'state.loadFailed'
@@ -273,6 +274,7 @@ export const zh: WakatimeDict = {
   'config.groupDiagnostics': '诊断',
   'config.saveFailed': '保存失败',
   'config.errReadonly': '配置只读: 配置文件结构版本高于本插件支持版本, 暂不可修改',
+  'config.invalidValue': '取值不合法',
   'action.refresh': '刷新',
   'state.loading': '加载中…',
   'state.loadFailed': '加载失败(Web 接口仅在 web profile 提供)',
@@ -329,7 +331,7 @@ export const en: WakatimeDict = {
   'credential.errConfigReadonly': 'The config file uses a newer structure than this plugin supports, running read-only: the credential cannot be saved',
   'credential.errPersistFailed': 'Failed to write the credential to disk, please check the config directory permissions and retry',
   'credential.saveFailed': 'Failed to save the credential',
-  'stats.title': 'Agent collaboration stats',
+  'stats.title': 'Agent collaboration battle stats',
   'stats.promptChars': 'Prompt characters',
   'stats.promptEstimate': '≈ {n} token(s)',
   'stats.tokenPerSecond': '{n} token/s',
@@ -408,6 +410,7 @@ export const en: WakatimeDict = {
   'config.groupDiagnostics': 'Diagnostics',
   'config.saveFailed': 'Save failed',
   'config.errReadonly': 'Config is read-only: the config file structure is newer than this plugin supports',
+  'config.invalidValue': 'Invalid value',
   'action.refresh': 'Refresh',
   'state.loading': 'Loading…',
   'state.loadFailed': 'Load failed (Web API is only available in the web profile)',

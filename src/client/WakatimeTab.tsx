@@ -36,6 +36,7 @@ import {
   WEB_SYNC_PATH,
   SYNC_CLIENT_HEADER,
   SYNC_FORCE_HEADER,
+  REPORT_INTERVAL_MAX_SECONDS,
 } from '../constants'
 import type { DigitGrouping } from '../config'
 import { averageOutputSpeed, effectiveTokens, formatThinkingDuration, groupDigits } from '../metrics'
@@ -372,13 +373,31 @@ export function WakatimeTab({ t }: WakatimeTabProps) {
     /* 判据与引擎 isCredentialRejected 同一套词: 官方 403 原文
        "This resource requires scopes: write_heartbeats." 只靠 credential|401|403 匹配不到,
        会让同一批心跳在横幅上显示"上报被拒"却在记录行显示"其它错误", 两处口径矛盾 */
-    if (/scope|permission|forbidden|unauthor|credential|api key|token|401|403/i.test(error)) return t('logs.errCredential')
+    /* 与引擎 isCredentialRejected 同一判据: 401 一定是凭证问题, 403 只在错误体带 scope 或权限类文案时才算;
+       裸 forbidden 不算(服务端最常见的 403 错误体就是 {\"error\":\"Forbidden\"}, 与凭证无关) */
+    if (/scope|permission|unauthor|credential|api key|token|401/i.test(error)) return t('logs.errCredential')
     /* 服务端对载荷类错误的原文形如 "WakaTime API responded with status 422"; 不映射会把英文直出到中文界面 */
     /* 429 是限流而不是载荷问题: 单列一条文案(引擎对 429 只回队列轮转且不计尝试次数), 否则会被误当成端点不被接受 */
     if (/status 429|rate limit/i.test(error)) return t('logs.errRateLimit')
     if (/non-JSON/i.test(error) || /status (400|404|413|422)/i.test(error)) return t('logs.errPayload')
     if (/network|timeout|ENOTFOUND|ECONN|fetch failed|5\d\d|^HTTP \d{3}$/i.test(error)) return t('logs.errNetwork')
     return t('logs.errUnknown')
+  }
+
+  /* 取值非法时把服务端指出的字段名接到提示后面, 便于直接定位是哪一项;
+     逐项写字面键而不是查表, 让文案校验脚本能看到具体键 */
+  const invalidValueSuffix = (message: string): string => {
+    switch (message.split('|')[1] ?? '') {
+      case 'enabled': return `: ${t('config.enabled')}`
+      case 'reportInterval': return `: ${t('config.reportInterval')}`
+      case 'reportEnabled': return `: ${t('config.reportEnabled')}`
+      case 'includeTokens': return `: ${t('config.includeTokens')}`
+      case 'includePrompts': return `: ${t('config.includePrompts')}`
+      case 'debug': return `: ${t('config.debug')}`
+      case 'tableBorders': return `: ${t('config.tableBorders')}`
+      case 'digitGrouping': return `: ${t('config.digitGrouping')}`
+      default: return ''
+    }
   }
 
   /* 传输层失败只保留语言中立的 HTTP 状态码: "Failed to fetch" 与 "unexpected status payload"
@@ -408,10 +427,20 @@ export function WakatimeTab({ t }: WakatimeTabProps) {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ [key]: value }),
     })
-      .then((response) => {
-        /* 只读运行态回 409 config_readonly: 单独识别, 不把裸状态码抛给界面 */
-        if (response.status === 409) throw new Error('config_readonly')
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      .then(async (response) => {
+        if (!response.ok) {
+          /* 稳定错误码优先: 只读态与取值非法都能给出可操作的中文说明,
+             不把裸状态码或英文原文抛给界面; 读不出错误码时退回状态码 */
+          const body = await response.json().catch(() => null) as { error?: unknown } | null
+          const code = typeof body?.error === 'string' ? body.error : ''
+          if (code === 'config_readonly') throw new Error('config_readonly')
+          /* 取值非法时带上服务端指出的字段名, 界面据此点出是哪一项不合规 */
+          if (code === 'invalid-value') {
+            const field = typeof (body as { field?: unknown } | null)?.field === 'string' ? (body as { field: string }).field : ''
+            throw new Error('invalid_value|' + field)
+          }
+          throw new Error(`HTTP ${response.status}`)
+        }
         /* 服务端已按新配置重算战绩与展示项, 刷新状态使主视图同步 */
         pendingPatch.current.delete(key)
         setTick((value) => value + 1)
@@ -420,7 +449,9 @@ export function WakatimeTab({ t }: WakatimeTabProps) {
         const message = (error as Error).message
         const text = message === 'config_readonly'
           ? t('config.errReadonly')
-          : t('config.saveFailed') + transportSuffix(message)
+          : message.startsWith('invalid_value')
+            ? t('config.invalidValue') + invalidValueSuffix(message)
+            : t('config.saveFailed') + transportSuffix(message)
         setNotice({ kind: 'error', text })
         /* 写入失败:重新拉取状态,使草稿回到服务端已生效的值 */
         pendingPatch.current.delete(key)
@@ -814,6 +845,7 @@ function WakatimePanels(props: PanelsProps) {
                 onChange={(value) => { onDraft('reportInterval', value) }}
                 onCommit={(value) => { onPatch('reportInterval', value) }}
                 disabled={data.readOnly === true}
+                max={REPORT_INTERVAL_MAX_SECONDS}
               />
             </div>
             <div className={css.configGroup}>
@@ -1102,12 +1134,14 @@ function ToggleField({ label, checked, onChange, disabled }: { label: string; ch
 
 /* 数字输入行:标签文本与官方形态输入框;
    输入过程只回传草稿值,失焦或回车才回传提交值(避免中间值即时生效) */
-function NumberField({ label, value, onChange, onCommit, disabled }: {
+function NumberField({ label, value, onChange, onCommit, disabled, max }: {
   label: string
   value: number
   onChange: (value: number) => void
   onCommit: (value: number) => void
   disabled?: boolean
+  /* 上界: 与服务端同一常量, 越界值不提交(否则只会拿回一条保存失败) */
+  max?: number
 }) {
   /* 本地草稿为字符串: 允许输入框被清空、允许输入过程中的中间值,
      空值或非法值只影响草稿, 失焦/回车时回滚到服务端已生效的值 */
@@ -1124,7 +1158,8 @@ function NumberField({ label, value, onChange, onCommit, disabled }: {
   const commit = (next: string): void => {
     setEditing(false)
     const parsed = Number(next)
-    if (next.trim() === '' || !Number.isFinite(parsed) || parsed < 1) {
+    /* 必须是 1 起的整数且不超过上界: 小数与越界值在提交前就回滚, 不产生一次必然失败的请求 */
+    if (next.trim() === '' || !Number.isInteger(parsed) || parsed < 1 || (max !== undefined && parsed > max)) {
       /* 非法或空: 回滚到服务端已生效的值 */
       setRaw(Number.isFinite(value) ? String(value) : '')
       return
@@ -1141,6 +1176,7 @@ function NumberField({ label, value, onChange, onCommit, disabled }: {
           className={`${css.input} ${css.inputNarrow}`}
           type="number"
           min={1}
+          max={max}
           aria-label={label}
           disabled={disabled}
           value={raw}
@@ -1149,7 +1185,9 @@ function NumberField({ label, value, onChange, onCommit, disabled }: {
             setEditing(true)
             setRaw(next)
             const parsed = Number(next)
-            if (next === '' || !Number.isFinite(parsed) || parsed < 1) return
+            /* 非法值只停在本地草稿, 不回传: 否则失焦回滚时会以被污染的草稿为目标,
+               输入框停在越界值上, 而服务端从未收到过它 */
+            if (next === '' || !Number.isInteger(parsed) || parsed < 1 || (max !== undefined && parsed > max)) return
             onChange(parsed)
           }}
           onFocus={() => {

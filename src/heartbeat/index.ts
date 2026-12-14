@@ -104,7 +104,8 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
   private breakerOpenUntil = 0
   /* 降级态: 熔断一旦触发就置位, 期间可重试失败不再消耗单条尝试预算;
      这样才能真正避免"长时间外部故障把整条积压烧进失败列表", 推送成功即复位 */
-  private degraded = false
+  /* 熔断期间由 breakerOpenUntil 直接闸住推送; 不再另设降级标志,
+     尝试预算的冻结改由 suppressesAttempt 按错误类别决定 */
   /* 最近一次推送成功的时刻:从未成功为 null, 状态接口据此区分"从没上报成功"与"暂时积压" */
   private lastSuccessAt: number | null = null
   /* 凭证被拒的运行态: 凭证一直无效时界面与工具面据此提示, 而不是只留一条节流日志 */
@@ -244,7 +245,7 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
         this.credentialRejected = null
       }
       for (const { entry, error } of retryable) {
-        const attempts = this.degraded && !isTerminalError(error) ? entry.attempts : entry.attempts + 1
+        const attempts = this.suppressesAttempt(error) ? entry.attempts : entry.attempts + 1
         if (isTerminalError(error) || attempts >= PUSH_TASK_MAX_ATTEMPTS) {
           this.appendFailedTask({ ...entry, attempts }, error.message)
         } else {
@@ -333,7 +334,7 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
       }
       const terminal = isTerminalError(error)
       for (const entry of batch) {
-        const attempts = this.degraded && !terminal ? entry.attempts : entry.attempts + 1
+        const attempts = this.suppressesAttempt(error) ? entry.attempts : entry.attempts + 1
         if (terminal || attempts >= PUSH_TASK_MAX_ATTEMPTS) {
           this.appendFailedTask({ ...entry, attempts }, message)
         } else {
@@ -352,6 +353,15 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
     }
   }
 
+  /* 是否冻结单条尝试预算: 服务级故障(网络异常或 5xx)一律不消耗次数, 与是否已熔断无关 ——
+     熔断阈值是整批失败轮数, 小积压往往在熔断置位前就把单条预算烧完, 等不到保护.
+     403/429 这类与外部故障无关的逐条拒绝照常累计, 否则它们会永远轮转,
+     既不给用户可点的失败行, 队列也会一路涨到上限后被压缩 */
+  private suppressesAttempt(error: unknown): boolean {
+    if (!(error instanceof WakaTimeError)) return false
+    return error.status === 0 || error.status >= 500
+  }
+
   /* 记一次可重试失败: 连续达到阈值即熔断一段时间, 期间 push() 不发起请求.
      典型场景是外部服务长时间 5xx 或网络中断: 不熔断时每轮都会消耗一次单条尝试预算,
      十几分钟内整条积压就会全部进入失败列表, 之后新心跳还会被上限丢弃 */
@@ -360,7 +370,6 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
     if (this.retryableFailureStreak < PUSH_FAILURE_BREAKER_THRESHOLD) return
     this.breakerOpenUntil = Date.now() + PUSH_FAILURE_BREAKER_COOLDOWN_MS
     this.retryableFailureStreak = 0
-    this.degraded = true
     this.log('warn', `[wakatime] push keeps failing, pausing for ${Math.round(PUSH_FAILURE_BREAKER_COOLDOWN_MS / 1000)}s; heartbeats stay queued`)
   }
 
@@ -368,7 +377,6 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
   private notePushSuccess(): void {
     this.retryableFailureStreak = 0
     this.breakerOpenUntil = 0
-    this.degraded = false
   }
 
   /* 手动重试一条失败任务:移回队尾并重置尝试次数,原失败记录标记为已重试 */
@@ -686,7 +694,9 @@ function isCredentialRejected(error: unknown): boolean {
   if (error.status === 401) return true
   if (error.status !== 403) return false
   const text = `${error.message} ${error.code ?? ''}`.toLowerCase()
-  return /scope|permission|forbidden|unauthor|credential|api key|token/.test(text)
+  /* 不匹配裸 forbidden: 官方最常见的 403 错误体就是 {"error":"Forbidden"}, 与凭证无关,
+     一并按凭证失效处理会让队列永不收敛且界面无可处理项 */
+  return /scope|permission|unauthor|credential|api key|token/.test(text)
 }
 
 /* 限流判定: 429 与心跳本身无关, 回队尾轮转且不计尝试次数 */

@@ -163,6 +163,14 @@ export class AuthManagerImpl implements AuthManager {
   /* 实际保存流程(在写队列内执行) */
   private async applyCredential(slot: CredentialSlot, input: string): Promise<SetCredentialResult> {
     if (this.envSecret(slot) !== null) throw new CredentialInputError('env_locked')
+    /* 只读运行态直接拒绝: 否则会先做一次写入探测(单次最长 30 秒)才在落盘阶段失败,
+       用户白等一个往返; 与清除凭证的前置闸门同口径.
+       拒绝前先复查磁盘: 只读可能只是本进程的过期判断, 磁盘已回到可识别结构时
+       refresh 会复位标记, 否则这条前置闸门会切断进程内唯一的自愈路径 */
+    if (this.configManager.isReadOnly()) {
+      await this.configManager.refresh()
+      if (this.configManager.isReadOnly()) throw new ConfigReadOnlyError()
+    }
     const detection = detectSlotCredential(input, slot)
     if (!detection.ok) throw new CredentialInputError(rejectCode(detection.reason))
     const secret = input.trim()
@@ -294,8 +302,12 @@ export class AuthManagerImpl implements AuthManager {
     const locked = targets.filter((target) => this.envSecret(target) !== null)
     if (locked.length === targets.length) throw new CredentialInputError('env_locked')
     /* 只读态同样拦下清除: 凭证与配置两条写路由都回 409, 清除不能悄悄回 200
-       让脚本调用方以为已经清掉了(实际磁盘一点没动) */
-    if (this.configManager.isReadOnly()) throw new ConfigReadOnlyError()
+       让脚本调用方以为已经清掉了(实际磁盘一点没动). 与保存路径一致, 先复查磁盘
+       让磁盘已恢复的进程有机会复位只读标记 */
+    if (this.configManager.isReadOnly()) {
+      await this.configManager.refresh()
+      if (this.configManager.isReadOnly()) throw new ConfigReadOnlyError()
+    }
     const stored = await this.config()
     if (!stored) {
       /* 读不到配置不等于"没有凭证": 文件可能刚变成未来版本(只读), 这时回 200 等于谎报已清除.

@@ -40,7 +40,9 @@ export interface WakatimeToolsOptions {
 function describeRejection(message: string): string {
   /* 401/403 与浏览器端 describeLogError 同判据: 服务端错误体为空时原文只有状态码, 少了这两个数字
      同一句话会在工具面落"其它错误"、在界面落"凭证不可用" */
-  if (/scope|permission|forbidden|unauthor|credential|api key|token|401|403/i.test(message)) return translate('status.rejectedCredential')
+  /* 与引擎 isCredentialRejected 同一判据: 401 一定算, 403 只在错误体带 scope 或权限类文案时才算,
+     裸 forbidden 不算, 否则普通 403 会被误报成凭证被拒 */
+  if (/scope|permission|unauthor|credential|api key|token|401/i.test(message)) return translate('status.rejectedCredential')
   if (/network|fetch|timeout|ECONN|ENOTFOUND|EAI_AGAIN|socket/i.test(message)) return translate('status.rejectedNetwork')
   return translate('status.rejectedOther')
 }

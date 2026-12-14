@@ -273,8 +273,6 @@ export class LocalStore {
     return this.legacy
   }
 
-  /* 数据侧是否只读运行(结构版本更高/读不出/待迁移时禁止写盘): 界面据此提示,
-     否则"数字照常增长但退出即丢"对用户完全不可见 */
   /* 只读原因是否属于"结构不认识/待迁移"(这类不该把磁盘队列重新推出去);
      暂时读不出属于可自愈的只读, 队列照常恢复, 等写盘恢复后继续推送 */
   canRestorePending(): boolean {
@@ -393,8 +391,17 @@ export class LocalStore {
        这里写出空的 v3 文件会让红字提示永久消失, 旧快照再也并进来 */
     if (this.legacy !== null) return false
     /* 未来版本态同理: 每次统计变更都会走到这里, 不早退就变成每 2 秒抢一次锁、读一遍整文件、
-       刷一条同样的告警. 解除由 reloadOnce 在检测到文件回到可识别结构时完成 */
-    if (this.futureVersion) return false
+       刷一条同样的告警. 但解除只靠 reloadIfChanged 会被"没有界面流量"卡住:
+       这里先按 mtime 复查一次, 文件已回到可识别结构就继续往下写盘, 否则早退 */
+    if (this.futureVersion) {
+      const mtime = await fileMtime(this.path())
+      if (mtime === null || mtime !== this.mtime) {
+        await this.reloadOnce()
+        if (this.futureVersion) return false
+      } else {
+        return false
+      }
+    }
     const dir = resolveConfigDir()
     const path = this.path()
     try {

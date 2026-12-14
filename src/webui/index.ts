@@ -156,7 +156,7 @@ async function handleStatus(req: IncomingMessage, res: ServerResponse, deps: Web
   }
   /* 其它 profile 进程可能刚写过数据:先按 mtime 并入, 界面立即看到对方增量 */
   await deps.store.reloadIfChanged()
-  const status = await deps.auth.getStatus()
+  const status = await deps.auth.getStatus({ resolveAccount: false })
   const config = deps.runtimeConfig.get()
   /* 检测到旧版数据时带上来源, 界面据此显示迁移提示 */
   const legacy = deps.store.legacyStatus()
@@ -476,7 +476,7 @@ async function handleSync(req: IncomingMessage, res: ServerResponse, deps: WebUi
     writeJson(res, 200, body)
     return
   }
-  const status = await deps.auth.getStatus()
+  const status = await deps.auth.getStatus({ resolveAccount: false })
   /* 三种失败要能区分: 读取槽未配置 / 读取槽被服务端拒绝 / 网络或上游失败.
      只按 status.read.configured 二分会把"令牌失效"误报成网络问题 */
   const failure = deps.sync.lastFailure()
