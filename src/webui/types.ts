@@ -9,7 +9,7 @@
 import type { StatsView } from '../local-store/resolve'
 import type { LegacySource } from '../local-store'
 import type { DigitGrouping } from '../config'
-import type { TransmissionStatus } from '../heartbeat'
+import type { ReportErrorKind, TransmissionStatus } from '../heartbeat'
 
 /* 单槽凭证状态(0.5.0 双槽: write 用 API Key, read 用 OAuth 令牌) */
 export interface WebSlotStatus {
@@ -17,6 +17,8 @@ export interface WebSlotStatus {
   configured: boolean
   /* 是否由环境变量提供(不落盘) */
   fromEnv: boolean
+  /* 写入槽是否由官方 WakaTime 配置文件只读回退提供 */
+  fromWakatimeCfg: boolean
   /* 打码值(明文永不回传) */
   maskedSecret?: string
   /* 该槽凭证最后写入时刻(Unix 毫秒) */
@@ -130,6 +132,11 @@ export interface WebLogEntry {
   /* 失败任务对应的心跳对象与已尝试次数 */
   entity?: string
   attempts?: number
+  /* 产生该记录的上报请求唯一批次标识与发送前重试次数 */
+  batchId?: string
+  retryCount?: number
+  /* 稳定错误分类(界面据此本地化, 不依赖错误原文) */
+  errorKind?: ReportErrorKind
 }
 
 /* 云端同步响应:ok=true 携带解析后的战绩视图;失败仅返回原因 */

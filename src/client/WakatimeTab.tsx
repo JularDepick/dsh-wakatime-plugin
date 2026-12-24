@@ -191,8 +191,9 @@ export function WakatimeTab({ t }: WakatimeTabProps) {
         setCloudState('idle')
         /* 被环境变量占住的槽位清不掉, 其余已清: 明确点名, 否则用户以为全清了 */
         const skipped = body.skipped ?? []
+        const fallbackWrite = data?.write.fromWakatimeCfg === true
         setNotice(skipped.length === 0
-          ? { kind: 'ok', text: t('credential.cleared') }
+          ? { kind: 'ok', text: fallbackWrite ? t('credential.clearedWithFallback') : t('credential.cleared') }
           : { kind: 'info', text: t('credential.clearSkipped') + ': ' + skipped.map((slot) => (slot === 'write' ? t('status.slotWrite') : t('status.slotRead'))).join(' / ') })
         setTick((value) => value + 1)
       })
@@ -315,8 +316,8 @@ export function WakatimeTab({ t }: WakatimeTabProps) {
     if (code === 'different_account') return t('credential.errDifferentAccount')
     if (code === 'config_readonly') return t('credential.errConfigReadonly')
     if (code === 'persist_failed') return t('credential.errPersistFailed')
-    /* 未知错误码不再直显服务端英文原文 */
-    return t('credential.errInvalid')
+    /* 未知错误码不再直显服务端英文原文或误报为凭证无效 */
+    return t('credential.saveFailed')
   }
 
   /* 拉取状态与上报日志;已配置且本地无云端缓存时才同步 */
@@ -368,18 +369,26 @@ export function WakatimeTab({ t }: WakatimeTabProps) {
 
   /* 上报记录失败原因: 已知类别映射为字典文案, 未覆盖的原文不再直出(中文界面里出现英文整句),
      统一落到"其它错误", 需要原文时看宿主日志 */
-  const describeLogError = (error: string | undefined): string => {
+  const describeErrorText = (error: string | undefined, errorKind?: WebLogEntry['errorKind']): string => {
     if (error === undefined || error === '') return ''
-    /* 判据与引擎 isCredentialRejected 同一套词: 官方 403 原文
-       "This resource requires scopes: write_heartbeats." 只靠 credential|401|403 匹配不到,
-       会让同一批心跳在横幅上显示"上报被拒"却在记录行显示"其它错误", 两处口径矛盾 */
-    /* 与引擎 isCredentialRejected 同一判据: 401 一定是凭证问题, 403 只在错误体带 scope 或权限类文案时才算;
-       裸 forbidden 不算(服务端最常见的 403 错误体就是 {\"error\":\"Forbidden\"}, 与凭证无关) */
+    /* 优先使用引擎写入的稳定错误类别: 响应摘要中的任意文本(如 token, 5xx)不参与分类 */
+    switch (errorKind) {
+      case 'credential': return t('logs.errCredential')
+      case 'rateLimit': return t('logs.errRateLimit')
+      case 'payload': return t('logs.errPayload')
+      case 'responseShape': return t('logs.errResponseShape')
+      case 'response': return t('logs.errResponse')
+      case 'network': return t('logs.errNetwork')
+      case 'unknown': return t('logs.errUnknown')
+      default: break
+    }
+    /* 旧记录没有 errorKind: 回退到原文匹配, 先识别批量响应异常与非 JSON 响应,
+       避免响应摘要或旧错误文案被误归为凭证/载荷问题 */
+    if (/bulk heartbeat response (shape not recognized|entry count mismatch)|bulk response entry (without a status code|shape not recognized)/i.test(error)) return t('logs.errResponseShape')
+    if (/non-JSON|Network response lost/i.test(error)) return t('logs.errResponse')
     if (/scope|permission|unauthor|credential|api key|token|401/i.test(error)) return t('logs.errCredential')
-    /* 服务端对载荷类错误的原文形如 "WakaTime API responded with status 422"; 不映射会把英文直出到中文界面 */
-    /* 429 是限流而不是载荷问题: 单列一条文案(引擎对 429 只回队列轮转且不计尝试次数), 否则会被误当成端点不被接受 */
     if (/status 429|rate limit/i.test(error)) return t('logs.errRateLimit')
-    if (/non-JSON/i.test(error) || /status (400|404|413|422)/i.test(error)) return t('logs.errPayload')
+    if (/status (400|404|413|422)/i.test(error)) return t('logs.errPayload')
     if (/network|timeout|ENOTFOUND|ECONN|fetch failed|5\d\d|^HTTP \d{3}$/i.test(error)) return t('logs.errNetwork')
     return t('logs.errUnknown')
   }
@@ -549,7 +558,7 @@ export function WakatimeTab({ t }: WakatimeTabProps) {
               clearConfirm={clearConfirm}
               configOpen={configOpen}
               configToggleRef={configToggleRef}
-              describeLogError={describeLogError}
+              describeErrorText={describeErrorText}
               onToggleLogs={() => { setLogsOpen(!logsOpen) }}
               onToggleConfig={() => { setConfigOpen(!configOpen) }}
               onRefresh={() => { setTick((value) => value + 1) }}
@@ -594,7 +603,7 @@ interface PanelsProps {
   clearConfirm: boolean
   configOpen: boolean
   configToggleRef: MutableRefObject<HTMLButtonElement | null>
-  describeLogError: (error: string | undefined) => string
+  describeErrorText: (error: string | undefined, errorKind?: WebLogEntry['errorKind']) => string
   onToggleLogs: () => void
   onToggleConfig: () => void
   onRefresh: () => void
@@ -619,7 +628,7 @@ function WakatimePanels(props: PanelsProps) {
   const { t, data, draft, logs, logsOpen, cloudState, syncError } = props
   const { slotInputs, savingSlot, clearConfirm } = props
   const { configOpen, configToggleRef } = props
-  const { describeLogError, onToggleLogs, onRefresh, onSync, onRetry, onMigrate, onClearCredentials, onToggleConfig } = props
+  const { describeErrorText, onToggleLogs, onRefresh, onSync, onRetry, onMigrate, onClearCredentials, onToggleConfig } = props
   const { onSlotInput, onSaveSlot, onPatch, onDraft } = props
   /* 战绩视图由服务端解析:本地累计量已与云端快照逐项取最大 */
   const view = data.stats  /* 表格边框:配置项驱动(默认开启),关闭时退回仅横向分隔线的观感 */
@@ -640,12 +649,16 @@ function WakatimePanels(props: PanelsProps) {
   /* 上报记录详情:失败原因(稳定标识映射)与本次上报内容摘要(类别计数与项目/分支);
      旧版记录没有摘要时回退为心跳对象 */
   const logDetail = (entry: WebLogEntry): string => {
-    const reason = describeLogError(entry.error)
+    const reason = describeErrorText(entry.error, entry.errorKind)
     const base = entry.detail ?? entry.entity ?? ''
     const attempts = entry.attempts === undefined
       ? ''
       : t('logs.attempts').replace('{n}', String(entry.attempts))
-    const content = base === '' ? attempts : (attempts === '' ? base : `${base} · ${attempts}`)
+    const batch = entry.batchId === undefined ? '' : t('logs.batch').replace('{id}', entry.batchId.slice(0, 8))
+    const retries = entry.retryCount === undefined || entry.retryCount === 0
+      ? ''
+      : t('logs.retries').replace('{n}', String(entry.retryCount))
+    const content = [base, attempts, batch, retries].filter((part) => part !== '').join(' · ')
     if (reason === '') return content
     return content === '' ? reason : `${reason} · ${content}`
   }
@@ -715,12 +728,13 @@ function WakatimePanels(props: PanelsProps) {
       <span className={css.fieldLabel}>{title}</span>
       <div className={css.credentialRow}>
         <span className={css.tag} data-tone={status.configured ? 'success' : 'outline'}>
-          {status.configured ? t('status.configured') : t('status.slotMissing')}
+          {status.configured ? t('status.slotConfigured') : t('status.slotMissing')}
         </span>
         {status.maskedSecret === undefined ? null : (
           <span className={css.muted}>{status.maskedSecret}</span>
         )}
         {status.fromEnv ? <span className={css.muted}>{t('credential.fromEnv')}</span> : null}
+        {status.fromWakatimeCfg ? <span className={css.muted}>{t('credential.fromWakatimeCfg')}</span> : null}
         {status.updatedAt === undefined ? null : (
           <span className={css.muted}>
             {t('credential.updatedAt')}
@@ -764,7 +778,7 @@ function WakatimePanels(props: PanelsProps) {
           <span className={css.tag} data-tone={data.configured ? 'success' : 'outline'}>
             {data.configured ? t('status.configured') : t('status.notConfigured')}
           </span>
-          {data.write.configured || data.read.configured ? (
+          {(data.write.configured && !data.write.fromWakatimeCfg) || data.read.configured ? (
             <button
               type="button"
               className={clearConfirm
@@ -906,7 +920,7 @@ function WakatimePanels(props: PanelsProps) {
         <div className={css.banner} role="status">
           <span className={css.bannerTitle}>{t('status.rejectedTitle')}</span>
           {/* 服务端原文只留作悬停提示: 中文界面里直出英文整句属缺陷, 正文走与上报记录同源的分类文案 */}
-          <span title={describeLogError(rejected.message)}>{t('status.rejectedDetail').replace('{reason}', describeLogError(rejected.message))}</span>
+          <span title={describeErrorText(rejected.message, rejected.kind)}>{t('status.rejectedDetail').replace('{reason}', describeErrorText(rejected.message, rejected.kind))}</span>
           <span>{t('status.queuedDetail').replace('{n}', String(data.transmission?.queued ?? 0))}</span>
         </div>
       )}
@@ -944,7 +958,9 @@ function WakatimePanels(props: PanelsProps) {
       {rejected === null && data.configured && data.sameAccount === 'unknown' ? (
         <div className={css.banner} role="status">
           <span className={css.bannerTitle}>{t('status.sameAccountTitle')}</span>
-          <span>{data.fromEnv ? t('status.sameAccountEnvDetail') : t('status.sameAccountDetail')}</span>
+          <span>{data.fromEnv
+            ? t('status.sameAccountEnvDetail')
+            : data.write.fromWakatimeCfg ? t('status.sameAccountCfgDetail') : t('status.sameAccountDetail')}</span>
         </div>
       ) : null}
 
@@ -1035,7 +1051,7 @@ function WakatimePanels(props: PanelsProps) {
                       {logs.map((entry) => (
                         <tr key={entry.id}>
                           <td>{formatTime(entry.time)}</td>
-                          <td>{groupDigits(entry.count, groupSize)} {t('logs.count')}</td>
+                          <td>{groupDigits(entry.count, groupSize)} {entry.count === 1 ? t('logs.countOne') : t('logs.count')}</td>
                           <td className={entry.ok ? css.ok : css.error}>{logStateText(entry)}</td>
                           <td className={css.muted} data-column="detail">{logDetail(entry)}</td>
                           <td data-column="action">

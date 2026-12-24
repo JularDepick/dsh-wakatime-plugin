@@ -163,6 +163,7 @@ async function handleStatus(req: IncomingMessage, res: ServerResponse, deps: Web
   const slotOf = (slot: typeof status.write): WebSlotStatus => ({
     configured: slot.configured,
     fromEnv: slot.fromEnv,
+    fromWakatimeCfg: slot.fromWakatimeCfg,
     ...(slot.maskedSecret === undefined ? {} : { maskedSecret: slot.maskedSecret }),
     ...(slot.updatedAt === undefined ? {} : { updatedAt: slot.updatedAt }),
   })
@@ -400,6 +401,9 @@ async function handleLogs(req: IncomingMessage, res: ServerResponse, deps: WebUi
       ...(entry.error !== undefined ? { error: entry.error } : {}),
       ...(entry.detail !== undefined ? { detail: entry.detail } : {}),
       ...(entry.taskId !== undefined ? { taskId: entry.taskId } : {}),
+      ...(entry.batchId !== undefined ? { batchId: entry.batchId } : {}),
+      ...(entry.retryCount !== undefined ? { retryCount: entry.retryCount } : {}),
+      ...(entry.errorKind !== undefined ? { errorKind: entry.errorKind } : {}),
       ...(task !== undefined ? { entity: task.heartbeat.entity, attempts: task.attempts } : {}),
       ...(entry.taskId === undefined ? {} : { retryable: localTask }),
     }

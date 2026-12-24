@@ -27,6 +27,8 @@ export interface SlotStatus {
   configured: boolean
   /* 凭证是否来自环境变量(不落盘) */
   fromEnv: boolean
+  /* 写入槽是否由官方 WakaTime 配置文件只读回退提供(不落盘, 无法在界面取证或清除) */
+  fromWakatimeCfg: boolean
   /* 展示用打码凭证 */
   maskedSecret?: string
   /* 凭证最后写入时刻(Unix 毫秒) */

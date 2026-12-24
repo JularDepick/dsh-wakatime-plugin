@@ -16,9 +16,11 @@ export type WakatimeKey =
   | 'status.slotWrite'
   | 'status.slotRead'
   | 'status.slotMissing'
+  | 'status.slotConfigured'
   | 'status.sameAccountTitle'
   | 'status.sameAccountDetail'
   | 'status.sameAccountEnvDetail'
+  | 'status.sameAccountCfgDetail'
   | 'status.readOnlyTitle'
   | 'status.readOnlyDetail'
   | 'status.dataReadOnlyTitle'
@@ -28,6 +30,7 @@ export type WakatimeKey =
   | 'status.sameAccountDifferentTitle'
   | 'credential.title'
   | 'credential.fromEnv'
+  | 'credential.fromWakatimeCfg'
   | 'credential.save'
   | 'credential.placeholderApiKey'
   | 'credential.placeholderOauth'
@@ -40,6 +43,7 @@ export type WakatimeKey =
   | 'credential.clearConfirm'
   | 'credential.clearFailed'
   | 'credential.cleared'
+  | 'credential.clearedWithFallback'
   | 'credential.clearSkipped'
   | 'credential.added'
   | 'credential.partial'
@@ -49,7 +53,6 @@ export type WakatimeKey =
   | 'credential.errOauthFormat'
   | 'credential.errUnknownFormat'
   | 'credential.errWrongSlot'
-  | 'credential.errInvalid'
   | 'credential.errEnvLocked'
   | 'credential.errReadScope'
   | 'credential.errWriteScope'
@@ -89,6 +92,7 @@ export type WakatimeKey =
   | 'logs.collapse'
   | 'logs.empty'
   | 'logs.count'
+  | 'logs.countOne'
   | 'logs.time'
   | 'logs.records'
   | 'logs.result'
@@ -99,8 +103,12 @@ export type WakatimeKey =
   | 'logs.retry'
   | 'logs.retrying'
   | 'logs.attempts'
+  | 'logs.batch'
+  | 'logs.retries'
   | 'logs.errCredential'
   | 'logs.errNetwork'
+  | 'logs.errResponse'
+  | 'logs.errResponseShape'
   | 'logs.errPayload'
   | 'logs.errRateLimit'
   | 'logs.errUnknown'
@@ -153,9 +161,11 @@ export const zh: WakatimeDict = {
   'status.slotWrite': '写入槽',
   'status.slotRead': '读取槽',
   'status.slotMissing': '未配置',
+  'status.slotConfigured': '已配置',
   'status.sameAccountTitle': '两槽尚未确认是同一个账号',
   'status.sameAccountDetail': '写入槽与读取槽必须属于同一个 WakaTime 用户; 重新保存任一槽时会再次取证',
   'status.sameAccountEnvDetail': '由环境变量提供的槽位无法在界面里取证; 移除对应的环境变量并重启后重新保存该槽即可取证',
+  'status.sameAccountCfgDetail': '写入槽由官方 WakaTime 配置(只读回退)提供, 无法在界面完成同账号取证; 将官方配置里的 API Key 填入写入槽并保存后即可取证',
   'status.dataReadOnlyTitle': '本地数据只读',
   'status.dataReadOnlyDetail': '数据文件结构版本高于本插件或当前读不出, 本次运行不会写盘: 战绩与待发送队列在退出时丢失, 请检查数据目录或升级插件后重启',
   'status.readOnlyTitle': '配置文件为更高版本, 当前只读运行',
@@ -165,6 +175,7 @@ export const zh: WakatimeDict = {
   'status.sameAccountDifferentTitle': '两槽不属于同一个账号, 上报已暂停',
   'credential.title': '凭证',
   'credential.fromEnv': '由环境变量提供',
+  'credential.fromWakatimeCfg': '由官方 WakaTime 配置提供(只读回退)',
   'credential.save': '保存',
   'credential.placeholderApiKey': '粘贴 WakaTime API Key…',
   'credential.placeholderOauth': '粘贴 OAuth 访问令牌…',
@@ -177,6 +188,7 @@ export const zh: WakatimeDict = {
   'credential.clearConfirm': '确认清除?',
   'credential.clearFailed': '清除凭证失败, 请稍后重试',
   'credential.cleared': '已清除凭证, 本地战绩保留',
+  'credential.clearedWithFallback': '本地保存的凭证已清除; 写入槽仍由官方 WakaTime 配置提供',
   'credential.clearSkipped': '以下槽位由环境变量提供, 未能清除',
   'credential.added': '已保存凭证',
   'credential.partial': '另一槽尚未配置, 上报仍暂停',
@@ -186,14 +198,13 @@ export const zh: WakatimeDict = {
   'credential.errOauthFormat': 'OAuth 令牌形态不符: 应以 waka_tok_ 开头, 且长度不小于 20 字符',
   'credential.errUnknownFormat': '无法识别的凭证格式',
   'credential.errWrongSlot': '凭证类型与槽位不符: 写入槽填 API Key, 读取槽填 OAuth 令牌',
-  'credential.errInvalid': '凭证无效或验证失败',
   'credential.errEnvLocked': '该槽凭证由环境变量提供(WAKATIME_API_KEY 或 WAKATIME_OAUTH_TOKEN), 其优先级高于本地保存; 请先移除对应环境变量再重启 dsh',
   'credential.errReadScope': '该 OAuth 令牌被服务端拒绝, 无法读取账号与战绩; 请确认复制的是完整令牌',
   'credential.errWriteScope': '该 API Key 被服务端拒绝, 无法写入心跳; 请确认复制的是完整密钥',
   'credential.errNetwork': '验证凭证时网络异常, 请检查网络后重试',
   'credential.errDifferentAccount': '两槽不属于同一个 WakaTime 用户, 已拒绝保存; 若要换账号, 请先清除两槽凭证再依次填入',
-  'credential.errConfigReadonly': '配置文件结构版本高于本插件, 当前只读运行, 无法保存凭证',
-  'credential.errPersistFailed': '凭证写入磁盘失败, 请检查配置目录权限后重试',
+  'credential.errConfigReadonly': '配置文件结构版本高于本插件, 当前只读运行, 无法保存或清除凭证',
+  'credential.errPersistFailed': '凭证配置写入磁盘失败, 请检查配置目录权限后重试',
   'credential.saveFailed': '保存凭证失败',
   'stats.title': 'Agent 协作战绩',
   'stats.promptChars': '提示词字符总量',
@@ -226,6 +237,7 @@ export const zh: WakatimeDict = {
   'logs.collapse': '收起上报记录',
   'logs.empty': '暂无上报记录',
   'logs.count': '条',
+  'logs.countOne': '条',
   'logs.time': '时间',
   'logs.records': '条数',
   'logs.result': '结果',
@@ -236,8 +248,12 @@ export const zh: WakatimeDict = {
   'logs.retry': '重试',
   'logs.retrying': '重试中…',
   'logs.attempts': '已尝试 {n} 次',
+  'logs.batch': '批次 {id}',
+  'logs.retries': '此前重试 {n} 次',
   'logs.errCredential': '凭证失效或权限不足',
   'logs.errNetwork': '网络或服务端异常',
+  'logs.errResponse': '服务端响应异常, 已按结果未知自动重试',
+  'logs.errResponseShape': '批量响应异常',
   'logs.errPayload': '上报被服务端拒绝(载荷或端点不被接受)',
   'logs.errRateLimit': '被 WakaTime 限流, 该批已回到队列等待自动重试',
   'logs.errUnknown': '其它错误',
@@ -277,7 +293,7 @@ export const zh: WakatimeDict = {
   'config.invalidValue': '取值不合法',
   'action.refresh': '刷新',
   'state.loading': '加载中…',
-  'state.loadFailed': '加载失败(Web 接口仅在 web profile 提供)',
+  'state.loadFailed': '加载状态失败, 请稍后重试',
 }
 
 export const en: WakatimeDict = {
@@ -289,9 +305,11 @@ export const en: WakatimeDict = {
   'status.slotWrite': 'Write slot',
   'status.slotRead': 'Read slot',
   'status.slotMissing': 'Not configured',
+  'status.slotConfigured': 'Configured',
   'status.sameAccountTitle': 'The two slots are not confirmed as the same account',
   'status.sameAccountDetail': 'The write slot and the read slot must belong to the same WakaTime user; saving either slot verifies it again',
   'status.sameAccountEnvDetail': 'A slot supplied by an environment variable cannot be verified in the UI; remove that variable, restart dsh and save the slot again to verify',
+  'status.sameAccountCfgDetail': 'The write slot is provided by the official WakaTime config (read-only fallback), so same-account verification cannot run here; save that API key into the write slot to verify it',
   'status.dataReadOnlyTitle': 'Local data is read-only',
   'status.dataReadOnlyDetail': 'The data file uses a newer structure than this plugin supports, or cannot be read right now, so this run never writes to disk: stats and the pending queue are lost on exit. Check the data directory or upgrade the plugin, then restart',
   'status.readOnlyTitle': 'The config file is from a newer version, running read-only',
@@ -301,6 +319,7 @@ export const en: WakatimeDict = {
   'status.sameAccountDifferentTitle': 'The two slots belong to different accounts, reporting is paused',
   'credential.title': 'Credentials',
   'credential.fromEnv': 'Provided by environment',
+  'credential.fromWakatimeCfg': 'Provided by the official WakaTime config (read-only fallback)',
   'credential.save': 'Save',
   'credential.placeholderApiKey': 'Paste your WakaTime API key…',
   'credential.placeholderOauth': 'Paste your OAuth access token…',
@@ -313,6 +332,7 @@ export const en: WakatimeDict = {
   'credential.clearConfirm': 'Confirm clear?',
   'credential.clearFailed': 'Failed to clear the credentials, please retry',
   'credential.cleared': 'Credentials cleared; local stats are kept',
+  'credential.clearedWithFallback': 'Saved credentials cleared; the write slot is still provided by the official WakaTime config',
   'credential.clearSkipped': 'These slots are supplied by environment variables and were not cleared',
   'credential.added': 'Credential saved',
   'credential.partial': 'The other slot is still empty, reporting stays paused',
@@ -322,14 +342,13 @@ export const en: WakatimeDict = {
   'credential.errOauthFormat': 'Malformed OAuth token: it must start with waka_tok_ and be at least 20 characters long',
   'credential.errUnknownFormat': 'Unrecognized credential format',
   'credential.errWrongSlot': 'Wrong credential type for this slot: API key for the write slot, OAuth token for the read slot',
-  'credential.errInvalid': 'Credential invalid or verification failed',
   'credential.errEnvLocked': 'This slot is supplied by an environment variable (WAKATIME_API_KEY or WAKATIME_OAUTH_TOKEN) and takes precedence over the saved credential; remove that variable and restart dsh',
   'credential.errReadScope': 'The OAuth token was rejected and cannot read the account or stats; make sure the whole token was copied',
   'credential.errWriteScope': 'The API key was rejected and cannot write heartbeats; make sure the whole key was copied',
   'credential.errNetwork': 'Network error while verifying the credential, please retry',
   'credential.errDifferentAccount': 'The two slots belong to different WakaTime users, so the save was rejected; to switch accounts, clear both slots first and then fill them in one by one',
-  'credential.errConfigReadonly': 'The config file uses a newer structure than this plugin supports, running read-only: the credential cannot be saved',
-  'credential.errPersistFailed': 'Failed to write the credential to disk, please check the config directory permissions and retry',
+  'credential.errConfigReadonly': 'The config file uses a newer structure than this plugin supports, running read-only: credentials cannot be saved or cleared',
+  'credential.errPersistFailed': 'Failed to write the credential configuration to disk, please check the config directory permissions and retry',
   'credential.saveFailed': 'Failed to save the credential',
   'stats.title': 'Agent collaboration battle stats',
   'stats.promptChars': 'Prompt characters',
@@ -362,6 +381,7 @@ export const en: WakatimeDict = {
   'logs.collapse': 'Collapse report log',
   'logs.empty': 'No report records yet',
   'logs.count': 'items',
+  'logs.countOne': 'item',
   'logs.time': 'Time',
   'logs.records': 'Count',
   'logs.result': 'Result',
@@ -372,13 +392,17 @@ export const en: WakatimeDict = {
   'logs.retry': 'Retry',
   'logs.retrying': 'Retrying…',
   'logs.attempts': 'attempts: {n}',
+  'logs.batch': 'batch {id}',
+  'logs.retries': 'prior retries: {n}',
   'logs.errCredential': 'Credential rejected or lacking permission',
   'logs.errNetwork': 'Network or upstream error',
+  'logs.errResponse': 'Unexpected server response; treated as unknown and retried automatically',
+  'logs.errResponseShape': 'Unexpected bulk response',
   'logs.errPayload': 'Rejected by the server (payload or endpoint not accepted)',
   'logs.errRateLimit': 'Rate limited by WakaTime; this batch went back to the queue for an automatic retry',
   'logs.errUnknown': 'Other error',
   'status.rejectedShort': 'Push rejected',
-  'status.rejectedTitle': 'Heartbeat pushes are rejected by the server',
+  'status.rejectedTitle': 'The server rejected the heartbeat report',
   'status.rejectedDetail': 'Reason: {reason}',
   'status.queuedDetail': '{n} heartbeats are queued and will be pushed once the credential is fixed',
   'logs.retryUnavailable': 'That failed task is no longer pending, it may belong to another process or was already retried',
@@ -413,5 +437,5 @@ export const en: WakatimeDict = {
   'config.invalidValue': 'Invalid value',
   'action.refresh': 'Refresh',
   'state.loading': 'Loading…',
-  'state.loadFailed': 'Load failed (Web API is only available in the web profile)',
+  'state.loadFailed': 'Failed to load status, please retry',
 }

@@ -51,7 +51,7 @@ export function normalizeSettings(value: unknown): StoredSettings | undefined {
   if (typeof raw.includePrompts === 'boolean') settings.includePrompts = raw.includePrompts
   if (typeof raw.debug === 'boolean') settings.debug = raw.debug
   if (typeof raw.tableBorders === 'boolean') settings.tableBorders = raw.tableBorders
-  if (typeof raw.reportInterval === 'number' && Number.isFinite(raw.reportInterval)
+  if (typeof raw.reportInterval === 'number' && Number.isFinite(raw.reportInterval) && Number.isInteger(raw.reportInterval)
     && raw.reportInterval >= 1 && raw.reportInterval <= REPORT_INTERVAL_MAX_SECONDS) {
     settings.reportInterval = raw.reportInterval
   }

@@ -1,6 +1,6 @@
 # 版本号索引
 
-项目当前版本号: `v0.6.1`
+项目当前版本号: `v0.6.2`
 
 > 读取到本文件时,请先查看Git历史,配置文件,关键文档,然后再向用户汇报确认项目当前的真正版本号并更新(如果需要)
 
@@ -14,7 +14,7 @@ src/translation/zh-CN.ini:2
 src/translation/en-US.ini:2
 src/translation/.example_zh-CN.ini:2
 README.md:5
-README_en-US.md:5
+README.en-US.md:5
 docs/repo-spec/tag-release-spec.md:15,23  # Tag&Release 规范里的版本号示例(随定版更新)
 docs/tech-spec/dsh-web-tab-experience.md:5  # 已核对过的发布包清单与支持区间
 # 版本文档(v*-*.md)按版本新建,旧版本文档不重命名,故不在同步清单内

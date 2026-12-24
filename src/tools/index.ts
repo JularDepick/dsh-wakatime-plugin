@@ -13,7 +13,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { AuthManager } from '../auth'
-import type { TransmissionStatus } from '../heartbeat'
+import type { ReportErrorKind, TransmissionStatus } from '../heartbeat'
 import type { StatsView } from '../local-store/resolve'
 import { ConfigReadOnlyError, CredentialInputError } from '../errors'
 import { averageOutputSpeed, effectiveTokens, formatThinkingDuration } from '../metrics'
@@ -36,12 +36,13 @@ export interface WakatimeToolsOptions {
 }
 
 /* 凭证被拒原因归类: 服务端英文原文只进日志, 工具面按类别给本地化文案,
-   与 Web 界面 describeLogError 同口径(同一信息两侧不能一个中文一个英文) */
-function describeRejection(message: string): string {
-  /* 401/403 与浏览器端 describeLogError 同判据: 服务端错误体为空时原文只有状态码, 少了这两个数字
-     同一句话会在工具面落"其它错误"、在界面落"凭证不可用" */
-  /* 与引擎 isCredentialRejected 同一判据: 401 一定算, 403 只在错误体带 scope 或权限类文案时才算,
-     裸 forbidden 不算, 否则普通 403 会被误报成凭证被拒 */
+   与 Web 界面错误分类同口径(同一信息两侧不能一个中文一个英文) */
+function describeRejection(message: string, kind?: ReportErrorKind): string {
+  /* 优先使用引擎给出的稳定错误类别 */
+  if (kind === 'credential') return translate('status.rejectedCredential')
+  if (kind === 'network' || kind === 'response') return translate('status.rejectedNetwork')
+  if (kind !== undefined) return translate('status.rejectedOther')
+  /* 旧调用/旧状态没有 kind 时回退原文匹配: 401 一定算, 403 只在错误体带 scope 或权限类文案时才算 */
   if (/scope|permission|unauthor|credential|api key|token|401/i.test(message)) return translate('status.rejectedCredential')
   if (/network|fetch|timeout|ECONN|ENOTFOUND|EAI_AGAIN|socket/i.test(message)) return translate('status.rejectedNetwork')
   return translate('status.rejectedOther')
@@ -163,7 +164,9 @@ export class WakatimeTools {
         /* 逐槽一行: 两槽各自可能未配置或来自环境变量, 合成一行会让用户看不出缺哪一槽 */
         const slotLine = (slot: typeof status.write): string => {
           if (!slot.configured) return translate('status.slotMissing')
-          const prefix = slot.fromEnv ? translate('credential.fromEnv') + ' ' : ''
+          const prefix = slot.fromEnv
+            ? translate('credential.fromEnv') + ' '
+            : slot.fromWakatimeCfg ? translate('credential.fromWakatimeCfg') + ' ' : ''
           return (prefix + (slot.maskedSecret ?? '')).trim()
         }
         const verdict = status.sameAccount === 'same'
@@ -195,7 +198,7 @@ export class WakatimeTools {
             ? translate('status.neverSuccess')
             : translate('status.lastSuccess') + ': ' + formatTimestamp(transmission.lastSuccessAt))
           if (transmission.rejected !== null) {
-            lines.push(translate('status.rejected') + ': ' + describeRejection(transmission.rejected.message))
+            lines.push(translate('status.rejected') + ': ' + describeRejection(transmission.rejected.message, transmission.rejected.kind))
           }
         }
         /* 数据侧只读: 本进程不写盘, 战绩与待发送队列退出即丢, 工具面必须让 Agent 看到 */
@@ -260,7 +263,9 @@ export class WakatimeTools {
     const status = await this.options.auth.getStatus({ resolveAccount: false })
     /* 两槽各报打码值: 只看一个 credential 字段无法判断缺的是写入槽还是读取槽 */
     const credential = (slot: typeof status.write): string => (slot.configured
-      ? ((slot.fromEnv ? translate('credential.fromEnv') + ' ' : '') + (slot.maskedSecret ?? '')).trim()
+      ? ((slot.fromEnv
+          ? translate('credential.fromEnv') + ' '
+          : slot.fromWakatimeCfg ? translate('credential.fromWakatimeCfg') + ' ' : '') + (slot.maskedSecret ?? '')).trim()
       : translate('status.slotMissing'))
     const lines = [
       'enabled=' + config.enabled,

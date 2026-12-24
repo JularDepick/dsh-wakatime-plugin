@@ -19,7 +19,8 @@ export interface Config {
   /* 界面语言:只接受 zh-CN / en-US(host 工具文案;Web UI 语言跟随 dsh web);
      写成别的值会让翻译加载失败并静默回退中文, 故在 schema 里就限定取值 */
   locale: 'zh-CN' | 'en-US'
-  /* 定时上报间隔(秒):启动加载时上报一次,之后按此间隔循环 */
+  /* 主定时上报间隔(秒):启动加载时上报一次,之后按此间隔循环;
+     另有固定 OFFLINE_FLUSH_INTERVAL_MS(30 秒)的补推轮, 不受该值约束 */
   reportInterval: number
   /* 是否开启定时上报:仅控制自动推送轮(启动/定时/补推),
      关闭时心跳留在待发送队列,重新开启后继续推送 */
@@ -40,7 +41,7 @@ export interface Config {
 export const Config: Schema<Config> = Schema.object({
   enabled: Schema.boolean().default(true),
   locale: Schema.union([Schema.const('zh-CN'), Schema.const('en-US')]).default('zh-CN'),
-  reportInterval: Schema.number().min(1).max(REPORT_INTERVAL_MAX_SECONDS).default(DEFAULT_REPORT_INTERVAL_SECONDS),
+  reportInterval: Schema.natural().min(1).max(REPORT_INTERVAL_MAX_SECONDS).default(DEFAULT_REPORT_INTERVAL_SECONDS),
   reportEnabled: Schema.boolean().default(true),
   includeTokens: Schema.boolean().default(true),
   includePrompts: Schema.boolean().default(true),

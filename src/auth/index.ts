@@ -387,11 +387,13 @@ export class AuthManagerImpl implements AuthManager {
   /* 单槽状态(不含明文) */
   private slotStatus(slot: CredentialSlot, stored: StoredConfig | null, resolved: ResolvedSlot): SlotStatus {
     const fromEnv = resolved.source === 'env'
-    if (resolved.secret === null) return { configured: false, fromEnv }
+    const fromWakatimeCfg = resolved.source === 'wakatime_cfg'
+    if (resolved.secret === null) return { configured: false, fromEnv, fromWakatimeCfg }
     const record = this.storedSlot(stored, slot)
     return {
       configured: true,
       fromEnv,
+      fromWakatimeCfg,
       maskedSecret: maskCredential(resolved.secret),
       /* 环境变量与官方配置文件优先于文件凭证: 此时磁盘上的写入时刻属于被覆盖的那一份, 不下发免得误读 */
       ...(resolved.source !== 'stored' || record === undefined ? {} : { updatedAt: record.updatedAt }),
