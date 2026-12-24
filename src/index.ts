@@ -42,6 +42,8 @@ export { AuthManagerImpl, pickUsername } from './auth'
 export { detectCredentialType, detectSlotCredential, maskCredential } from './credential-format'
 /* 同账号取证: 便于回归脚本用小预算覆盖"预算耗尽一律 unknown"分支 */
 export { probeSameAccount } from './auth/same-account'
+/* 官方 WakaTime 配置文件解析: 便于回归脚本覆盖路径回退与 INI 解析 */
+export { parseWakatimeCfgApiKey, readWakatimeCfgApiKey } from './auth/wakatime-cfg'
 export { LocalStore, emptyStore, normalizeStore } from './local-store'
 export type { LegacySource, StoreFile } from './local-store'
 export { resolveStatsView } from './local-store/resolve'

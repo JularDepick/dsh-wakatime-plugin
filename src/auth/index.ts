@@ -31,6 +31,13 @@ import { WakaTimeError } from '../http'
 import { ApiKeyCredential, OauthCredential } from './credential'
 import { probeSameAccount } from './same-account'
 import type { AuthManager, AuthStatus, SameAccountVerdict, SetCredentialResult, SlotStatus, UserProfile } from './types'
+import { readWakatimeCfgApiKey } from './wakatime-cfg'
+
+/* 单槽凭证解析结果: source 标明来源, 只有两槽都来自落盘配置时同账号结论才有效 */
+interface ResolvedSlot {
+  secret: string | null
+  source: 'env' | 'stored' | 'wakatime_cfg' | null
+}
 
 /* /users/current 响应中用于解析账号名的字段(官方 username 与 full_name 均可为 null) */
 export interface ProfileFields {
@@ -91,6 +98,8 @@ export class AuthManagerImpl implements AuthManager {
   private profileFailureAt = 0
   /* 已告警过的环境变量槽位(避免每轮状态查询都重复告警) */
   private readonly envWarned = new Set<CredentialSlot>()
+  /* 官方配置文件里的 API Key 形态告警只记一次 */
+  private cfgWarned = false
   private loaded = false
   /* 凭证变更订阅者(作废云端快照等副作用由调用方处理) */
   private readonly listeners = new Set<() => void>()
@@ -127,24 +136,24 @@ export class AuthManagerImpl implements AuthManager {
      上报按「配置完整才推送」的口径: 只配好写入槽就推, 登录面会看起来正常却缺少账号与战绩,
      两个状态来回跳, 故要求两槽齐备才推送(心跳留在队列, 补齐后自动续传) */
   async getWriteAuthHeader(): Promise<AuthHeader> {
-    const secret = await this.slotSecret('write')
-    if (secret === null) throw new NotAuthenticatedError()
-    if ((await this.slotSecret('read')) === null) throw new NotAuthenticatedError()
+    const write = await this.resolveSlot('write')
+    if (write.secret === null) throw new NotAuthenticatedError()
+    const read = await this.resolveSlot('read')
+    if (read.secret === null) throw new NotAuthenticatedError()
     /* 两槽已确认不是同一个账号时拒绝写入: 否则心跳会进错账号的报表.
-       任一槽来自环境变量时落盘结论对不上当前生效的凭证(状态接口此时也报 unknown), 故不据此拦停 */
-    const envInvolved = this.envSecret('write') !== null || this.envSecret('read') !== null
-    if (!envInvolved && this.sameAccountOf(this.stored) === 'different') throw new NotAuthenticatedError()
-    return new ApiKeyCredential(secret).authHeader()
+       任一槽来自环境变量或官方配置文件时, 落盘结论对不上当前生效的凭证(状态接口此时也报 unknown), 故不据此拦停 */
+    if (this.verdictApplicable(write, read) && this.sameAccountOf(this.stored) === 'different') throw new NotAuthenticatedError()
+    return new ApiKeyCredential(write.secret).authHeader()
   }
 
   /* 读取槽认证头;未配置时抛 NotAuthenticatedError.
-     与写入槽同口径: 任一槽来自环境变量时, 落盘的取证结论对不上当前生效的凭证, 故不据此拦停 */
+     与写入槽同口径: 任一槽来自环境变量或官方配置文件时, 落盘的取证结论对不上当前生效的凭证, 故不据此拦停 */
   async getReadAuthHeader(): Promise<AuthHeader> {
-    const secret = await this.slotSecret('read')
-    if (secret === null) throw new NotAuthenticatedError()
-    const envInvolved = this.envSecret('write') !== null || this.envSecret('read') !== null
-    if (!envInvolved && this.sameAccountOf(this.stored) === 'different') throw new NotAuthenticatedError()
-    return new OauthCredential(secret).authHeader()
+    const read = await this.resolveSlot('read')
+    if (read.secret === null) throw new NotAuthenticatedError()
+    const write = await this.resolveSlot('write')
+    if (this.verdictApplicable(write, read) && this.sameAccountOf(this.stored) === 'different') throw new NotAuthenticatedError()
+    return new OauthCredential(read.secret).authHeader()
   }
 
   /* 保存单槽凭证:格式校验 -> 服务端验证 -> 同账号取证 -> 覆盖落盘;验证失败不落盘.
@@ -351,39 +360,41 @@ export class AuthManagerImpl implements AuthManager {
 
   async getStatus(options: { resolveAccount?: boolean } = {}): Promise<AuthStatus> {
     const stored = await this.config()
-    const writeSecret = await this.slotSecret('write')
-    const readSecret = await this.slotSecret('read')
-    const write = this.slotStatus('write', stored, writeSecret)
-    const read = this.slotStatus('read', stored, readSecret)
-    const configured = writeSecret !== null && readSecret !== null
-    /* 环境变量提供的槽位没有落盘时间戳, 取证结论无法对齐, 一律按未知处理 */
-    const sameAccount: SameAccountVerdict = write.fromEnv || read.fromEnv ? 'unknown' : this.sameAccountOf(stored)
+    const writeResolved = await this.resolveSlot('write')
+    const readResolved = await this.resolveSlot('read')
+    const write = this.slotStatus('write', stored, writeResolved)
+    const read = this.slotStatus('read', stored, readResolved)
+    const configured = writeResolved.secret !== null && readResolved.secret !== null
+    /* 环境变量或官方配置文件提供的槽位没有落盘时间戳, 取证结论无法对齐, 一律按未知处理 */
+    const volatile = writeResolved.source === 'env' || writeResolved.source === 'wakatime_cfg'
+      || readResolved.source === 'env'
+    const sameAccount: SameAccountVerdict = volatile ? 'unknown' : this.sameAccountOf(stored)
     const base: AuthStatus = {
       configured,
       fromEnv: write.fromEnv || read.fromEnv,
       write,
       read,
       sameAccount,
-      ...(stored?.writeScope === undefined || write.fromEnv ? {} : { writeScope: stored.writeScope }),
+      ...(stored?.writeScope === undefined || writeResolved.source !== 'stored' ? {} : { writeScope: stored.writeScope }),
     }
     /* 账号名只依赖读取槽: 只配好读取槽时也解析出来, 让界面能显示"哪个账号已就位".
        只读面(如 wakatime_config 的 get)不需要账号名, 传 resolveAccount=false 可避免一次外呼 */
-    if (readSecret === null || options.resolveAccount === false) return base
+    if (readResolved.secret === null || options.resolveAccount === false) return base
     const username = await this.resolveUsername(stored)
     return username === undefined ? base : { ...base, username }
   }
 
   /* 单槽状态(不含明文) */
-  private slotStatus(slot: CredentialSlot, stored: StoredConfig | null, secret: string | null): SlotStatus {
-    const fromEnv = this.envSecret(slot) !== null
-    if (secret === null) return { configured: false, fromEnv }
+  private slotStatus(slot: CredentialSlot, stored: StoredConfig | null, resolved: ResolvedSlot): SlotStatus {
+    const fromEnv = resolved.source === 'env'
+    if (resolved.secret === null) return { configured: false, fromEnv }
     const record = this.storedSlot(stored, slot)
     return {
       configured: true,
       fromEnv,
-      maskedSecret: maskCredential(secret),
-      /* 环境变量凭证优先于文件凭证: 此时磁盘上的写入时刻属于被覆盖的那一份, 不下发免得误读 */
-      ...(record === undefined || fromEnv ? {} : { updatedAt: record.updatedAt }),
+      maskedSecret: maskCredential(resolved.secret),
+      /* 环境变量与官方配置文件优先于文件凭证: 此时磁盘上的写入时刻属于被覆盖的那一份, 不下发免得误读 */
+      ...(resolved.source !== 'stored' || record === undefined ? {} : { updatedAt: record.updatedAt }),
     }
   }
 
@@ -429,12 +440,39 @@ export class AuthManagerImpl implements AuthManager {
     return { userId: user.id, username: pickUsername(user) }
   }
 
-  /* 读取槽的某一槽凭证原文 */
+  /* 某一槽凭证原文(含官方配置文件回退) */
   private async slotSecret(slot: CredentialSlot): Promise<string | null> {
+    return (await this.resolveSlot(slot)).secret
+  }
+
+  /* 解析某一槽的生效凭证与来源: 环境变量 > 插件落盘配置 > 官方 ~/.wakatime.cfg(仅写入槽) */
+  private async resolveSlot(slot: CredentialSlot): Promise<ResolvedSlot> {
     const fromEnv = this.envSecret(slot)
-    if (fromEnv !== null) return fromEnv
+    if (fromEnv !== null) return { secret: fromEnv, source: 'env' }
     const stored = await this.config()
-    return this.storedSlot(stored, slot)?.secret ?? null
+    const storedSecret = this.storedSlot(stored, slot)?.secret ?? null
+    if (storedSecret !== null) return { secret: storedSecret, source: 'stored' }
+    if (slot === 'write') {
+      const fromCfg = await this.officialCfgSecret()
+      if (fromCfg !== null) return { secret: fromCfg, source: 'wakatime_cfg' }
+    }
+    return { secret: null, source: null }
+  }
+
+  /* 两槽都来自落盘配置时, 落盘的同账号结论才对应生效凭证 */
+  private verdictApplicable(write: ResolvedSlot, read: ResolvedSlot): boolean {
+    return write.source === 'stored' && read.source === 'stored'
+  }
+
+  /* 官方配置文件中的写入槽 API Key 回退: 形态不符时只告警一次, 与环境变量口径一致 */
+  private async officialCfgSecret(): Promise<string | null> {
+    const secret = await readWakatimeCfgApiKey()
+    if (secret === null) return null
+    if (!this.cfgWarned && !detectSlotCredential(secret, 'write').ok) {
+      this.cfgWarned = true
+      this.logger?.warn?.('[wakatime] api_key in ~/.wakatime.cfg does not look like a valid WakaTime API key, the slot may never work')
+    }
+    return secret
   }
 
   /* 从落盘配置里取某个槽的凭证记录 */

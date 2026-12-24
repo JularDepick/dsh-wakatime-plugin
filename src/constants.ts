@@ -212,11 +212,19 @@ export const WEB_RETRY_PATH = '/api/wakatime/retry'
 /* 手动迁移旧版(0.3.0)数据: 界面上的红字提示点击后触发 */
 export const WEB_MIGRATE_PATH = '/api/wakatime/migrate'
 
+/* WakaTime 官方客户端配置文件(写入槽 API Key 的回退来源) */
+export const WAKATIME_CFG_FILE_NAME = '.wakatime.cfg'
+export const WAKATIME_CFG_SECTION = 'settings'
+
 /* 环境变量 */
 /* 读取槽 OAuth 访问令牌环境变量(优先于配置文件) */
 export const ENV_OAUTH_TOKEN = 'WAKATIME_OAUTH_TOKEN'
 /* 写入槽 API Key 环境变量(优先于配置文件; 与令牌一样不落盘) */
 export const ENV_API_KEY = 'WAKATIME_API_KEY'
+/* WakaTime 官方配置文件目录覆盖项 */
+export const ENV_WAKATIME_HOME = 'WAKATIME_HOME'
+/* XDG 配置根目录(官方配置文件的次级候选位置) */
+export const ENV_XDG_CONFIG_HOME = 'XDG_CONFIG_HOME'
 export const ENV_DEBUG = 'WAKATIME_DEBUG'
 /* 覆盖凭证配置目录(测试与自托管场景使用) */
 export const ENV_CONFIG_DIR = 'WAKATIME_CONFIG_DIR'
