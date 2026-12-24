@@ -215,6 +215,8 @@ export function migrateStoreFile(raw: unknown): StoreFile | null {
       failed: [],
       report: dedupeBy(report, (entry) => entry.id, REPORT_LOG_LIMIT),
     },
+    retired: {},
+    eventWatermarks: {},
   }
 }
 

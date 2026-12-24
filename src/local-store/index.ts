@@ -19,7 +19,9 @@ import {
   BUCKET_FILE_NAME,
   BUCKET_LOCK_FILE_NAME,
   BUCKET_SAVE_DEBOUNCE_MS,
+  EVENT_DEDUPE_SESSION_LIMIT,
   PERSIST_RETRY_BASE_MS,
+  RETIRED_TOMBSTONE_TTL_MS,
   PERSIST_RETRY_MAX_MS,
   STORAGE_LOCK_BACKOFF_MS,
   STORAGE_LOCK_RENEW_MS,
@@ -28,7 +30,8 @@ import {
   STORE_FILE_VERSION,
 } from '../constants'
 import { hardenPathPermissions, resolveConfigDir } from '../config-manager'
-import type { PendingHeartbeatState } from '../heartbeat'
+import type { PendingHeartbeatEntry, PendingHeartbeatState } from '../heartbeat'
+import { heartbeatMergeKeyOf } from '../heartbeat/identity'
 import { archiveLegacySnapshots, loadLegacySnapshots, migrateStoreFile } from '../migrate'
 import { archiveFileWithPath, cleanupStaleTempFiles, fileMtime, readJsonFileState, withFileLock, writeFileAtomic } from '../storage'
 import type { StatsTotals } from '../stats'
@@ -81,6 +84,8 @@ export class LocalStore {
   private futureVersion = false
   /* 检测到旧版数据(0.3.0 的分凭证数据桶或更早的独立快照): 不自动转换, 等界面确认后迁移 */
   private legacy: LegacySource | null = null
+  /* 最近一次裁剪退役墓碑内存表的时刻 */
+  private retiredPrunedAt = 0
   /* 在途迁移: 同一进程内并发点击复用同一次, 避免第二次把已转换的文件再归档一遍 */
   private migrating: Promise<StoreFile | null> | undefined
   /* 最近一次看到的磁盘内容: 只供读取侧合并展示, 不参与本进程的增量计算 */
@@ -260,6 +265,68 @@ export class LocalStore {
   /* 写入待发送状态 */
   setPending(pending: PendingHeartbeatState): void {
     this.data.pending = pending
+    this.touch()
+  }
+
+  /* 吸收共享合并视图后的待发送状态: 内存对齐到合并视图, 基线中的队列部分只对齐到实际磁盘视图.
+     若把基线抬到含本进程未落盘增量的合并视图, 后续落盘会把磁盘值 + (内存 - 基线) 的本进程增量算成 0,
+     静默丢失尚未发送的增量; 对齐到磁盘视图后, 内存较磁盘多出的部分仍会被识别为本地增量 */
+  adoptSharedPending(pending: PendingHeartbeatState): void {
+    const nextData = JSON.parse(JSON.stringify(pending)) as PendingHeartbeatState
+    const nextBaselineQueue = JSON.parse(JSON.stringify(this.diskView.pending.queue)) as PendingHeartbeatEntry[]
+    const changed = JSON.stringify(this.data.pending) !== JSON.stringify(nextData)
+      || JSON.stringify(this.baseline.pending.queue) !== JSON.stringify(nextBaselineQueue)
+    this.data.pending = nextData
+    this.baseline.pending.queue = nextBaselineQueue
+    if (changed) this.touch()
+  }
+
+  /* 登记旧键墓碑: 条目被送达、被窗口归并或被压缩掉后由心跳引擎回调.
+     墓碑随数据文件合并, 阻止其它 profile 的陈旧队列视图把已出队条目写回磁盘 */
+  markRetired(entries: readonly PendingHeartbeatEntry[]): void {
+    if (entries.length === 0) return
+    const now = Date.now()
+    for (const entry of entries) this.data.retired[heartbeatMergeKeyOf(entry)] = now
+    /* 内存表同样按保留期裁剪: 否则长驻进程持续送达会让 retired 单调增长, 视图/共享合并每次都要遍历全表 */
+    if (now - this.retiredPrunedAt >= 60_000 || Object.keys(this.data.retired).length > 4096) this.pruneRetired(now)
+    this.touch()
+  }
+
+  /* 裁剪超过保留期的墓碑(内存态与合并输出保持一致) */
+  private pruneRetired(now: number): void {
+    const cutoff = now - RETIRED_TOMBSTONE_TTL_MS
+    for (const [key, stamp] of Object.entries(this.data.retired)) {
+      if (typeof stamp !== 'number' || !Number.isFinite(stamp) || stamp <= cutoff) delete this.data.retired[key]
+    }
+    this.retiredPrunedAt = now
+  }
+
+  /* 已持久化的事件序号水位视图(磁盘+本进程内存增量合并) */
+  eventWatermarks(): Record<string, number> {
+    return { ...this.view().eventWatermarks }
+  }
+
+  /* 记录某会话已处理的最大事件序号: 写内存并防抖落盘; 会话表超限时淘汰最久未活跃的会话 */
+  recordEventSeq(sessionId: string, seq: number): void {
+    const marks = { ...this.data.eventWatermarks }
+    delete marks[sessionId]
+    marks[sessionId] = seq
+    this.setEventWatermarks(marks)
+  }
+
+  /* 替换本进程的事件水位表并通知落盘(供采集面在载入后回填启动窗口内的新水位) */
+  setEventWatermarks(watermarks: Record<string, number>): void {
+    const bounded: Record<string, number> = {}
+    for (const [sessionId, seq] of Object.entries(watermarks)) {
+      if (sessionId === '' || !Number.isSafeInteger(seq) || seq < 0) continue
+      delete bounded[sessionId]
+      bounded[sessionId] = seq
+    }
+    const keys = Object.keys(bounded)
+    const kept = keys.length <= EVENT_DEDUPE_SESSION_LIMIT
+      ? bounded
+      : Object.fromEntries(keys.slice(-EVENT_DEDUPE_SESSION_LIMIT).map((key) => [key, bounded[key] as number]))
+    this.data.eventWatermarks = kept
     this.touch()
   }
 
@@ -479,6 +546,9 @@ export class LocalStore {
            本进程(内存里没有那部分)的增量立刻变成负数被裁成 0, 并发 profile 下战绩会持续丢失 */
         this.baseline = snapshot
         this.diskView = merged
+        /* 合并输出已按 TTL 裁剪墓碑, 同步回内存表避免长期累积 */
+        this.data.retired = merged.retired
+        this.retiredPrunedAt = Date.now()
         this.cloudCleared = false
         this.persistRetryDelay = 0
         this.mtime = await fileMtime(path)

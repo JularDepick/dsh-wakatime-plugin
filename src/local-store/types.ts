@@ -22,4 +22,10 @@ export interface StoreFile {
   cloud: CloudSummary | null
   /* 待发送队列、失败任务与上报记录 */
   pending: PendingHeartbeatState
+  /* 已送达或被窗口归并/压缩掉的旧队列键墓碑(键 -> 退役时刻 Unix 毫秒),
+     用于跨进程合并时阻止其它 profile 的陈旧视图把这些条目写回队列 */
+  retired: Record<string, number>
+  /* 各会话已处理过的最大事件序号(会话 id -> event.seq): 跨插件重载/进程重启去重,
+     旧数据文件缺省该字段时按空对象归一化 */
+  eventWatermarks: Record<string, number>
 }

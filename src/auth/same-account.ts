@@ -95,7 +95,8 @@ function isStaleProbe(item: HeartbeatRecord): boolean {
   return true
 }
 
-/* 按日期删除若干条探测心跳: 失败只记告警, 不影响判定结果 */
+/* 按日期删除若干条探测心跳: 失败记明确告警(残留可由下次保存按前缀回收), 不影响判定结果.
+   返回是否删除成功, 供 finally 汇总清理不完整的情况 */
 async function deleteProbes(
   http: HttpClient,
   header: AuthHeader,
@@ -103,8 +104,8 @@ async function deleteProbes(
   ids: readonly string[],
   signal: AbortSignal,
   logger?: ProbeLogger,
-): Promise<void> {
-  if (ids.length === 0) return
+): Promise<boolean> {
+  if (ids.length === 0) return true
   try {
     await http.request(HEARTBEATS_BULK_PATH, {
       method: 'DELETE',
@@ -113,8 +114,10 @@ async function deleteProbes(
       noRetry: true,
       signal,
     })
+    return true
   } catch (error) {
-    logger?.warn?.('[wakatime] failed to delete same-account probe heartbeat: ' + String(error))
+    logger?.warn?.(`[wakatime] failed to delete ${ids.length} same-account probe heartbeat(s) on ${date}; residue stays on the server and the next credential save will reclaim it by prefix: ${String(error)}`)
+    return false
   }
 }
 
@@ -158,6 +161,9 @@ export async function probeSameAccount(
      已经命中后, 其余日期的读失败/形状异常只影响清理, 不再把结论降级成 unknown */
   const sweep = async (dates: readonly string[]): Promise<ReadResult> => {
     let hit = false
+    /* 某一天读失败/形状异常只把未命中的结论降级为 unknown, 仍继续扫完其余日期,
+       这样下一次保存能按前缀回收其它可读日期上的历史残留探测心跳 */
+    let unknown = false
     for (const date of dates) {
       let list: HeartbeatListResponse
       try {
@@ -168,16 +174,15 @@ export async function probeSameAccount(
           signal: budget.signal,
         })
       } catch (error) {
-        if (hit) {
-          logger?.warn?.('[wakatime] failed to sweep probe residue: ' + String(error))
-          continue
-        }
-        throw error
+        logger?.warn?.(`[wakatime] failed to read heartbeat list on ${date} while sweeping probe residue: ${String(error)}`)
+        if (!hit) unknown = true
+        continue
       }
       /* 响应不是数组(网关包装页, 分页包装, data 为 null)无法据此判定账号 */
       if (!Array.isArray(list?.data)) {
-        if (hit) continue
-        return { kind: 'unknown' }
+        logger?.warn?.(`[wakatime] heartbeat list on ${date} has an unrecognized shape while sweeping probe residue`)
+        if (!hit) unknown = true
+        continue
       }
       for (const item of list.data) {
         if (item === null || typeof item !== 'object') continue
@@ -196,12 +201,14 @@ export async function probeSameAccount(
       if (list.data.length === 0) continue
       /* 列表达到截断阈值: 服务端可能分页/截断, 未命中不等于不存在 */
       if (list.data.length >= SAME_ACCOUNT_LIST_TRUNCATE_HINT) {
-        if (hit) continue
-        return { kind: 'unknown' }
+        if (!hit) unknown = true
+        continue
       }
       /* 非空且未命中: 记下来, 继续扫其它候选日期 */
       lastMissSize = list.data.length
     }
+    if (hit) return { kind: 'ok', hit, size: lastMissSize }
+    if (unknown) return { kind: 'unknown' }
     return { kind: 'ok', hit, size: lastMissSize }
   }
   try {
@@ -270,12 +277,17 @@ export async function probeSameAccount(
     const cleanup = new AbortController()
     const cleanupTimer = setTimeout(() => { cleanup.abort() }, SAME_ACCOUNT_CLEANUP_BUDGET_MS)
     cleanupTimer.unref?.()
+    let failedDeletes = 0
     try {
       for (const [date, ids] of pending) {
-        await deleteProbes(http, writeHeader, date, [...ids], cleanup.signal, logger)
+        const ok = await deleteProbes(http, writeHeader, date, [...ids], cleanup.signal, logger)
+        if (!ok) failedDeletes += 1
       }
     } finally {
       clearTimeout(cleanupTimer)
+    }
+    if (failedDeletes > 0) {
+      logger?.warn?.(`[wakatime] same-account probe cleanup incomplete: ${failedDeletes} delete request(s) failed; the residue will be reclaimed by prefix on the next credential save`)
     }
   }
 }

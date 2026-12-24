@@ -10,20 +10,24 @@
  * 工具面提供 config/logout/status/stats.
  */
 
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { AuthManagerImpl } from './auth'
 import { SessionEventCollector } from './collector'
 import { Config } from './config'
 import type { Config as ConfigType } from './config'
-import { ConfigManagerImpl } from './config-manager'
-import { DEFAULT_LANGUAGE, ENV_DEBUG, OFFLINE_FLUSH_INTERVAL_MS, REPORT_INTERVAL_MAX_SECONDS } from './constants'
+import { ConfigManagerImpl, resolveConfigDir } from './config-manager'
+import { DEFAULT_LANGUAGE, DELIVERY_LEASE_FILE_NAME, DELIVERY_LOCK_FILE_NAME, ENV_DEBUG, OFFLINE_FLUSH_INTERVAL_MS, REPORT_INTERVAL_MAX_SECONDS } from './constants'
 import { HeartbeatEngineImpl } from './heartbeat'
+import type { PendingHeartbeatEntry } from './heartbeat'
 import { FetchHttpClient } from './http'
 import { LocalStore } from './local-store'
 import { resolveStatsView } from './local-store/resolve'
 import { ProjectDetector } from './project'
 import { RuntimeConfig } from './runtime-config'
 import { StatsTracker } from './stats'
+import { DeliveryLease } from './storage/lease'
 import { CloudSync } from './sync'
 import { WakatimeTools } from './tools'
 import { setLanguage } from './translation'
@@ -51,8 +55,11 @@ export type { StatsView } from './local-store/resolve'
 export { SessionEventCollector } from './collector'
 export { ConfigManagerImpl } from './config-manager'
 export { HeartbeatEngineImpl, normalizePendingState } from './heartbeat'
-export { compressPendingQueue, mergeAdjacentEntries } from './heartbeat/compress'
+export { coalescePendingQueue, compressPendingQueue, mergeAdjacentEntries } from './heartbeat/compress'
+export { heartbeatMergeKeyOf, heartbeatWindowKeyOf, withinHeartbeatWindow } from './heartbeat/identity'
+export { mergeStore } from './local-store/merge'
 export { FetchHttpClient } from './http'
+export { DeliveryLease } from './storage/lease'
 export { WakaTimeError } from './http'
 export { ProjectDetector } from './project'
 export { RuntimeConfig } from './runtime-config'
@@ -60,6 +67,16 @@ export { StatsTracker, normalizeTotals, emptyTotals } from './stats'
 export { CloudSync } from './sync'
 export { WakatimeTools } from './tools'
 export { translate, setLanguage, getLanguage } from './translation'
+
+/* 读取共享队列视图: 先按 mtime 并入其它进程落盘, 再给出合并视图与本进程增量.
+   未来版本/待迁移旧数据/不可读时磁盘队列不可信, 返回 null 阻止其经共享视图进入引擎重推;
+   本进程新产生的心跳仍留在自己的内存队列中正常上报 */
+export async function readSharedQueueView(store: LocalStore): Promise<{ queue: PendingHeartbeatEntry[]; retired: Record<string, number> } | null> {
+  await store.reloadIfChanged()
+  if (!store.canRestorePending()) return null
+  const snapshot = store.snapshot()
+  return { queue: snapshot.pending.queue, retired: snapshot.retired }
+}
 
 export function apply(ctx: Context, config: ConfigType) {
   /* 按配置初始化界面语言(回退默认语言) */
@@ -84,16 +101,35 @@ export function apply(ctx: Context, config: ConfigType) {
   debugEnabled = (): boolean => runtimeConfig.get().debug || process.env[ENV_DEBUG] === '1'
   const auth = new AuthManagerImpl(http, configManager, pluginLogger)
   const store = new LocalStore({ logger: pluginLogger })
+  /* 多 profile 共享队列: 同一数据目录同一时刻只允许一个进程推送; 租约文件与数据文件同目录 */
+  const lease = new DeliveryLease({
+    path: join(resolveConfigDir(), DELIVERY_LEASE_FILE_NAME),
+    lockPath: join(resolveConfigDir(), DELIVERY_LOCK_FILE_NAME),
+    ownerId: randomUUID(),
+  })
   const heartbeat = new HeartbeatEngineImpl(http, async () => auth.getWriteAuthHeader(), {
     enabled: config.enabled,
     includeTokens: config.includeTokens,
     includePrompts: config.includePrompts,
     logger: pluginLogger,
     onPendingChange: (state) => { store.setPending(state) },
+    /* 条目送达/被窗口归并/被压缩掉后登记墓碑, 防止其它进程陈旧视图把已出队键写回 */
+    onRetire: (entries) => { store.markRetired(entries) },
+    /* 吸收共享合并视图时同步对齐内存与基线, 防止磁盘已含计数被再次当作本进程增量叠加 */
+    onSharedAdopted: (state) => { store.adoptSharedPending(state) },
+    shared: {
+      pull: () => readSharedQueueView(store),
+      acquire: () => lease.acquire(),
+      release: () => lease.close(),
+    },
   })
   const stats = new StatsTracker({ onChange: (totals) => { store.setStats(totals) } })
   const project = new ProjectDetector()
-  const collector = new SessionEventCollector({ heartbeat, stats, project, logger: pluginLogger })
+  const collector = new SessionEventCollector({
+    heartbeat, stats, project, logger: pluginLogger,
+    /* 事件去重水位持久化到数据文件, 插件重载或进程重启后重放历史事件仍能忽略 */
+    onEventSeq: (sessionId, seq) => { store.recordEventSeq(sessionId, seq) },
+  })
   const cloudSync = new CloudSync(http, auth, pluginLogger)
   const resolveStats = () => resolveStatsView(store.snapshot())
   const tools = new WakatimeTools({
@@ -144,13 +180,21 @@ export function apply(ctx: Context, config: ConfigType) {
      必须在本文件里最早注册: Cordis 按注册逆序清理, 最早注册的最后执行, 采集监听与
      两个定时器那时已被摘除, 不会在快照之后再入队(否则那几条心跳只存在于内存) */
   ctx.effect(() => async () => {
+    /* 先在有限预算内等在途请求结算(结果未知的条目会带 retryAt 落盘, 重启后不立即重发) */
+    await heartbeat.whenIdle()
     store.setStats(stats.drain())
     store.setPending(heartbeat.pendingState())
-    await store.flush()
+    try {
+      await store.flush()
+    } finally {
+      /* 永久关闭发送所有权租约, 让其它 profile 下一轮可接手; 在途 push 循环不能再次取得 */
+      await lease.close()
+    }
   })
 
-  /* 事件采集: 监听器为效果, 卸载自动移除 */
+  /* 事件采集: 监听器为效果, 卸载自动移除; 卸载清理时先把聚合窗口冲刷入队再走统一落盘 */
   collector.attach(ctx)
+  ctx.effect(() => () => { collector.flushPending() })
 
   /* 工具注册: inject 保证 tools 服务就绪 */
   tools.register(ctx)
@@ -195,6 +239,9 @@ export function apply(ctx: Context, config: ConfigType) {
   /* 启动时读取本地数据: 恢复战绩与待发送状态(合并语义, 启动瞬间已入队的心跳不会被覆盖) */
   const restoreStore = async (): Promise<void> => {
     await store.load()
+    /* 合并持久化事件水位与载入窗口内已处理过的事件水位, 并写回存储 */
+    collector.seedEventWatermarks(store.eventWatermarks())
+    store.setEventWatermarks(collector.eventWatermarks())
     stats.seed(store.stats())
     /* 只读运行(高版本文件/待迁移/读不出)时磁盘上的队列不该被本进程重新推送,
        否则每次启动都会把这批重复上报一次; 图表展示仍走 diskView */

@@ -11,9 +11,9 @@
  * - 更新时间: 取最大值.
  */
 
-import { FAILED_TASK_LIMIT, PENDING_QUEUE_LIMIT, STORE_FILE_VERSION } from '../constants'
+import { EVENT_DEDUPE_SESSION_LIMIT, FAILED_TASK_LIMIT, PENDING_QUEUE_LIMIT, RETIRED_TOMBSTONE_TTL_MS, STORE_FILE_VERSION } from '../constants'
 import { compressPendingQueue, mergeSameIdentity, trimReportLog } from '../heartbeat/compress'
-import type { PendingHeartbeatEntry } from '../heartbeat'
+import type { Heartbeat, PendingHeartbeatEntry } from '../heartbeat'
 import type { StatsTotals } from '../stats'
 import { heartbeatMergeKeyOf } from '../heartbeat/identity'
 import type { StoreFile } from './types'
@@ -25,12 +25,15 @@ const TOTAL_KEYS = [
   'promptTokens', 'thinkingMs',
 ] as const satisfies readonly (keyof StatsTotals)[]
 
-/* 列表合并选项: 上限、超限时的压缩手段、被丢弃条数的通知, 以及同键条目相遇时的归并手段 */
+/* 列表合并选项: 上限、超限时的压缩手段、被丢弃条数的通知, 以及同键条目相遇时的归并手段;
+   mergeWithBaseline 用于队列这类带可加计数的列表: 同键同时存在于磁盘与内存时,
+   按 disk + max(0, memory - baseline) 叠加本进程尚未落盘的增量, 而不是让内存旧视图覆盖磁盘新值 */
 interface MergeListOptions<T> {
   limit?: number
   compress?: (items: readonly T[]) => T[]
   onDrop?: (count: number) => void
   merge?: (left: T, right: T) => T
+  mergeWithBaseline?: (diskItem: T, memoryItem: T, baselineItem: T | undefined) => T
 }
 
 /* 按标识合并列表: 以磁盘为基底, 叠加本进程相对基线的改动(新增 / 删除 / 同键更新);
@@ -46,7 +49,7 @@ function mergeList<T>(
   keyOf: (item: T) => string,
   options: MergeListOptions<T> = {},
 ): T[] {
-  const { limit, compress, onDrop, merge } = options
+  const { limit, compress, onDrop, merge, mergeWithBaseline } = options
   /* 内存侧同键先归并(队列按计数相加), 否则同键条目只会留下最后一个 */
   const liveByKey = new Map<string, T>()
   for (const item of memory) {
@@ -63,13 +66,22 @@ function mergeList<T>(
     if (existing === undefined) diskByKey.set(key, item)
     else if (merge !== undefined) diskByKey.set(key, merge(existing, item))
   }
-  const baseKeys = new Set(baseline.map(keyOf))
+  const baselineByKey = new Map<string, T>()
+  for (const item of baseline) {
+    const key = keyOf(item)
+    const existing = baselineByKey.get(key)
+    baselineByKey.set(key, existing === undefined || merge === undefined ? item : merge(existing, item))
+  }
+  const baseKeys = new Set(baselineByKey.keys())
   const removed = new Set([...baseKeys].filter((key) => !liveByKey.has(key)))
   const known = new Set<string>()
   let result: T[] = []
   for (const [key, item] of diskByKey) {
     if (removed.has(key)) continue
-    result.push(liveByKey.get(key) ?? item)
+    const live = liveByKey.get(key)
+    if (live === undefined) result.push(item)
+    else if (mergeWithBaseline !== undefined) result.push(mergeWithBaseline(item, live, baselineByKey.get(key)))
+    else result.push(live)
     known.add(key)
   }
   /* 追加本进程新增的条目: 只以"磁盘上有没有"为判据.
@@ -115,6 +127,109 @@ function mergeCloud(
   return memory.syncedAt >= disk.syncedAt ? memory : disk
 }
 
+/* 合并墓碑表: 取各侧较晚的退役时刻, 丢弃超过保留期的旧墓碑(避免无限增长) */
+function mergeRetired(sides: readonly (Record<string, number> | undefined)[]): Record<string, number> {
+  const cutoff = Date.now() - RETIRED_TOMBSTONE_TTL_MS
+  const result: Record<string, number> = {}
+  for (const side of sides) {
+    if (side === undefined) continue
+    for (const [key, stamp] of Object.entries(side)) {
+      if (typeof stamp !== 'number' || !Number.isFinite(stamp) || stamp <= cutoff) continue
+      const existing = result[key]
+      if (existing === undefined || stamp > existing) result[key] = stamp
+    }
+  }
+  return result
+}
+
+/* 队列可加计数: 合并同键条目时只对这些字段叠加本进程增量 */
+const QUEUE_COUNTER_FIELDS = ['ai_input_tokens', 'ai_output_tokens', 'ai_prompt_length', 'ai_line_changes', 'ai_cached_input_tokens'] as const
+
+/* 同键队列条目的跨进程合并: 以磁盘为基底, 叠加本进程相对上次落盘基线的正向增量.
+   基线缺失(例如本进程刚吸收共享视图还未落盘)时以 min(disk, memory) 作为已落盘部分,
+   仅把内存超过磁盘的部分视为本进程新增量; 尝试次数/发送次数取较大值, 退避时刻取较晚者 */
+function mergeQueueEntry(
+  disk: PendingHeartbeatEntry,
+  memory: PendingHeartbeatEntry,
+  baseline: PendingHeartbeatEntry | undefined,
+): PendingHeartbeatEntry {
+  const heartbeat: Heartbeat = { ...disk.heartbeat }
+  for (const field of QUEUE_COUNTER_FIELDS) {
+    const diskValue = disk.heartbeat[field] ?? 0
+    const memoryValue = memory.heartbeat[field] ?? 0
+    const baselineValue = baseline === undefined
+      ? Math.min(diskValue, memoryValue)
+      : baseline.heartbeat[field] ?? 0
+    const delta = Math.max(0, memoryValue - baselineValue)
+    const total = diskValue + delta
+    if (disk.heartbeat[field] !== undefined || memory.heartbeat[field] !== undefined) heartbeat[field] = total
+  }
+  const laterDefined = (left: number | undefined, right: number | undefined): number | undefined => {
+    if (left === undefined) return right
+    if (right === undefined) return left
+    return Math.max(left, right)
+  }
+  /* 手动重试重置: 内存的 resetAt 比基线新表示本进程刚显式清零, 即使内存 attempts 更小也必须以内存为准;
+     磁盘有更新 resetAt 时以磁盘为准; 否则按既有的保守合并规则叠加. */
+  const memoryResetAt = memory.resetAt
+  const baselineResetAt = baseline?.resetAt
+  const diskResetAt = disk.resetAt
+  const memoryHasNewReset = memoryResetAt !== undefined
+    && (baselineResetAt === undefined || memoryResetAt > baselineResetAt)
+  const diskHasNewerReset = diskResetAt !== undefined
+    && (memoryResetAt === undefined || diskResetAt > memoryResetAt)
+  let attempts: number
+  let retryAt: number | undefined
+  let unknownAt: number | undefined
+  if (memoryHasNewReset) {
+    attempts = memory.attempts
+    retryAt = memory.retryAt
+    unknownAt = memory.unknownAt
+  } else if (diskHasNewerReset) {
+    attempts = disk.attempts
+    retryAt = disk.retryAt
+    unknownAt = disk.unknownAt
+  } else {
+    attempts = Math.max(disk.attempts, memory.attempts, baseline?.attempts ?? 0)
+    retryAt = laterDefined(disk.retryAt, memory.retryAt)
+    unknownAt = laterDefined(disk.unknownAt, memory.unknownAt)
+  }
+  const resetAt = laterDefined(diskResetAt, memoryResetAt)
+  const sendCount = Math.max(disk.sendCount ?? 0, memory.sendCount ?? 0)
+  const origin = disk.origin === 'shared' || memory.origin === 'shared' || baseline?.origin === 'shared' ? 'shared' as const : undefined
+  return {
+    heartbeat,
+    enqueuedAt: Math.min(disk.enqueuedAt, memory.enqueuedAt),
+    attempts,
+    ...(sendCount > 0 ? { sendCount } : {}),
+    ...(retryAt === undefined ? {} : { retryAt }),
+    ...(unknownAt === undefined ? {} : { unknownAt }),
+    ...(resetAt === undefined ? {} : { resetAt }),
+    ...(origin === undefined ? {} : { origin }),
+  }
+}
+
+/* 事件水位合并: 同一会话取各侧最大序号, 控制会话数量上限 */
+function mergeEventWatermarks(sides: readonly (Record<string, number> | undefined)[]): Record<string, number> {
+  const merged: Record<string, number> = {}
+  for (const side of sides) {
+    if (side === undefined) continue
+    for (const [key, seq] of Object.entries(side)) {
+      if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) continue
+      const existing = merged[key]
+      if (existing === undefined || seq > existing) {
+        delete merged[key]
+        merged[key] = seq
+      }
+    }
+  }
+  const keys = Object.keys(merged)
+  if (keys.length <= EVENT_DEDUPE_SESSION_LIMIT) return merged
+  const bounded: Record<string, number> = {}
+  for (const key of keys.slice(-EVENT_DEDUPE_SESSION_LIMIT)) bounded[key] = merged[key] as number
+  return bounded
+}
+
 /* 合并整个数据文件: disk 为磁盘现值, memory 为本进程内存, baseline 为本进程上次落盘的内容 */
 export function mergeStore(disk: StoreFile, memory: StoreFile, baseline: StoreFile, onDrop?: (scope: string, count: number) => void): StoreFile {
   /* 待发送队列超限时先压缩(相邻两条合并, 保留最旧的未上报心跳),
@@ -127,19 +242,48 @@ export function mergeStore(disk: StoreFile, memory: StoreFile, baseline: StoreFi
   const reportMerged = mergeList(disk.pending.report, memory.pending.report, baseline.pending.report, (item) => item.id)
   const report = trimReportLog(reportMerged)
   if (report.length < reportMerged.length) reportDrop(reportMerged.length - report.length)
+  /* 墓碑(已送达/被窗口归并或压缩掉的旧键): 任何一侧的陈旧队列视图都不能把这些键再写回队列 */
+  const retired = mergeRetired([disk.retired, memory.retired, baseline.retired])
+  /* 墓碑只淘汰退役时刻及之前入队的旧副本; 同键同秒的新心跳(enqueuedAt 严格晚于退役时刻)必须保留 */
+  const isRetired = (entry: PendingHeartbeatEntry): boolean => {
+    const stamp = retired[heartbeatMergeKeyOf(entry)]
+    return typeof stamp === 'number' && entry.enqueuedAt <= stamp
+  }
+  const diskQueue = disk.pending.queue.filter((entry) => !isRetired(entry))
+  const memoryQueue = memory.pending.queue.filter((entry) => !isRetired(entry))
+  /* 磁盘+内存合并后若仍超过队列上限会做相邻压缩: 被并掉的旧键同步登记墓碑,
+     否则其它 profile 的陈旧副本或重启后的旧盘可能把已压缩/已送达条目复活 */
+  const compressedAway: PendingHeartbeatEntry[] = []
+  const queue = mergeList(diskQueue, memoryQueue, baseline.pending.queue, heartbeatMergeKeyOf, {
+    limit: PENDING_QUEUE_LIMIT,
+    compress: (items) => {
+      const before = [...items]
+      const result = compressPendingQueue(items, PENDING_QUEUE_LIMIT).queue
+      const kept = new Set(result.map(heartbeatMergeKeyOf))
+      for (const entry of before) {
+        if (!kept.has(heartbeatMergeKeyOf(entry))) compressedAway.push(entry)
+      }
+      return result
+    },
+    onDrop: queueDrop,
+    merge: mergeSameIdentity,
+    mergeWithBaseline: mergeQueueEntry,
+  })
+  const compressedAt = Date.now()
+  for (const entry of compressedAway) {
+    const key = heartbeatMergeKeyOf(entry)
+    retired[key] = Math.max(retired[key] ?? 0, compressedAt)
+  }
   return {
     version: STORE_FILE_VERSION,
     updatedAt: Math.max(disk.updatedAt, memory.updatedAt),
     stats: mergeStats(disk.stats, memory.stats, baseline.stats),
     cloud: mergeCloud(disk.cloud, memory.cloud, baseline.cloud),
+    retired,
+    eventWatermarks: mergeEventWatermarks([disk.eventWatermarks, memory.eventWatermarks, baseline.eventWatermarks]),
     pending: {
       /* 与入队归并共用同一套键(身份 + 项目 + 分支): 用更宽的身份键会把跨项目/分支的同秒工具心跳并成一条 */
-      queue: mergeList(disk.pending.queue, memory.pending.queue, baseline.pending.queue, heartbeatMergeKeyOf, {
-        limit: PENDING_QUEUE_LIMIT,
-        compress: (items) => compressPendingQueue(items, PENDING_QUEUE_LIMIT).queue,
-        onDrop: queueDrop,
-        merge: mergeSameIdentity,
-      }),
+      queue,
       failed: mergeList(disk.pending.failed, memory.pending.failed, baseline.pending.failed, (item) => item.id, {
         limit: FAILED_TASK_LIMIT,
         onDrop: failedDrop,

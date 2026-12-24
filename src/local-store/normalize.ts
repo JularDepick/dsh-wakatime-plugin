@@ -19,7 +19,31 @@ export function emptyStore(): StoreFile {
     stats: emptyTotals(),
     cloud: null,
     pending: { queue: [], failed: [], report: [] },
+    retired: {},
+    eventWatermarks: {},
   }
+}
+
+/* 墓碑归一化: 只接受正数有限时间戳, 丢弃非法键值(旧文件缺省该字段时为空对象) */
+export function normalizeRetired(value: unknown): Record<string, number> {
+  const retired: Record<string, number> = {}
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return retired
+  for (const [key, stamp] of Object.entries(value as Record<string, unknown>)) {
+    if (key === '' || typeof stamp !== 'number' || !Number.isFinite(stamp) || stamp <= 0) continue
+    retired[key] = stamp
+  }
+  return retired
+}
+
+/* 事件水位归一化: 会话 id 非空且序号为安全非负整数才保留 */
+export function normalizeEventWatermarks(value: unknown): Record<string, number> {
+  const marks: Record<string, number> = {}
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return marks
+  for (const [key, seq] of Object.entries(value as Record<string, unknown>)) {
+    if (key === '' || typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) continue
+    marks[key] = seq
+  }
+  return marks
 }
 
 /* 云端快照归一化:字段缺失或非法时按 0,整体不可用时返回 null */
@@ -56,5 +80,7 @@ export function normalizeStore(value: unknown, onDrop?: (scope: string, count: n
     stats: normalizeTotals(raw.stats),
     cloud: normalizeCloud(raw.cloud),
     pending: normalizePendingState(raw.pending, onDrop),
+    retired: normalizeRetired(raw.retired),
+    eventWatermarks: normalizeEventWatermarks(raw.eventWatermarks),
   }
 }
