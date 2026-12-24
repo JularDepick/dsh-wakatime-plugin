@@ -2,8 +2,8 @@
  * 待发送队列条目身份
  * 作者: JularDepick
  *
- * 身份键由心跳自身的字段拼成(time + entity + type + category),在队列内唯一,
- * 用于跨进程合并与启动载入时判定"同一条心跳"。
+ * 身份键由心跳自身的字段拼成(time + entity + type + category),用于跨进程合并与墓碑登记;
+ * 跨秒窗口归并另见 heartbeatWindowKeyOf/withinHeartbeatWindow.
  * 单独成文件的原因: 心跳层与本地存储层都要用它, 放在任一侧都会形成循环依赖。
  */
 
@@ -17,11 +17,27 @@ export function heartbeatKeyOf(entry: PendingHeartbeatEntry): string {
   return `${entry.heartbeat.time}|${entry.heartbeat.entity}|${entry.heartbeat.type}|${category}`
 }
 
-/* 入队合并用的键: 在身份键之上再加项目与分支.
-   工具心跳的实体是工具名(不带会话), 多个会话在同一毫秒调用同名工具时身份键相同,
-   只按身份键合并会把后一条的归属项目丢掉, 故合并判定比跨进程身份更严 */
+/* 持久化身份/墓碑键: 在身份键之上再加项目与分支.
+   工具心跳实体已携带会话上下文, 同秒同名工具在不同项目下仍凭项目与分支区分归属 */
 export function heartbeatMergeKeyOf(entry: PendingHeartbeatEntry): string {
   const project = entry.heartbeat.project ?? ''
   const branch = entry.heartbeat.branch ?? ''
   return `${heartbeatKeyOf(entry)}|${project}|${branch}`
+}
+
+/* 跨秒窗口归并的身份键: (entity, type, category, project, branch) 相同且在窗口内的心跳
+   合并为一条并累加计数; 这里不含 time, 供滑动窗口判定与分组使用 */
+export function heartbeatWindowKeyOf(entry: PendingHeartbeatEntry): string {
+  const category = entry.heartbeat.category ?? ''
+  const project = entry.heartbeat.project ?? ''
+  const branch = entry.heartbeat.branch ?? ''
+  return `${entry.heartbeat.entity}|${entry.heartbeat.type}|${category}|${project}|${branch}`
+}
+
+/* 两条心跳是否落在同一跨秒归并窗口: 身份键一致且时间差严格小于窗口秒数;
+   保留较早那条的身份与时间, 窗口内后续心跳只累加增量字段 */
+export function withinHeartbeatWindow(left: PendingHeartbeatEntry, right: PendingHeartbeatEntry, windowMs: number): boolean {
+  if (heartbeatWindowKeyOf(left) !== heartbeatWindowKeyOf(right)) return false
+  const windowSeconds = Math.max(1, Math.ceil(windowMs / 1000))
+  return Math.abs(left.heartbeat.time - right.heartbeat.time) < windowSeconds
 }

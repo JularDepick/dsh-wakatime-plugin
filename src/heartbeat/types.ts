@@ -42,11 +42,23 @@ export interface Heartbeat {
   is_write?: boolean
 }
 
-/* 待发送队列条目:心跳本体、入队时刻(Unix 毫秒)与已尝试次数 */
+/* 待发送队列条目:心跳本体、入队时刻(Unix 毫秒)与已尝试次数;
+   retryAt/unknownAt 记录结果未知后的最早重发时刻与最近未知时刻, 随队列落盘以便重启后继续退避;
+   sendCount 记录实际发送次数(含结果未知/响应异常的重发), 用于界面展示真实的此前重试次数 */
 export interface PendingHeartbeatEntry {
   heartbeat: Heartbeat
   enqueuedAt: number
   attempts: number
+  /* 最早可重发时刻(Unix 毫秒); 缺省或已到期表示可立即发送 */
+  retryAt?: number
+  /* 最近一次结果未知的时刻(Unix 毫秒) */
+  unknownAt?: number
+  /* 已实际发送的次数(缺省视为 0); 每次进入请求递增, 随条目持久化 */
+  sendCount?: number
+  /* 手动重试重置预算的时刻(Unix 毫秒): 合并时较新的一侧决定 attempts/retryAt/unknownAt, 防止旧基线把重置恢复 */
+  resetAt?: number
+  /* 来源: shared 表示从共享磁盘队列恢复/吸收的条目, 运行中数据文件变为高版本只读时冻结不再发送; 本进程新产生的心跳不带该标记 */
+  origin?: 'shared'
 }
 
 /* 推送失败任务:尝试次数耗尽后移出队列并持久化,可由用户在 Web 上报记录里手动重试 */
@@ -58,6 +70,9 @@ export interface FailedPushTask {
   enqueuedAt: number
   failedAt: number
 }
+
+/* 上报记录的稳定错误分类: 供界面按类别本地化, 不依赖错误原文或响应摘要中的任意文本 */
+export type ReportErrorKind = 'credential' | 'rateLimit' | 'network' | 'response' | 'responseShape' | 'payload' | 'unknown'
 
 /* 上报记录条目:batch 为一次批量上报的结果,task 为重试耗尽的单条任务 */
 export interface ReportEntry {
@@ -75,6 +90,12 @@ export interface ReportEntry {
   detail?: string
   /* 失败行对应的失败任务 id(仅 task 行,供前端渲染重试入口) */
   taskId?: string
+  /* 本次上报请求的唯一批次标识(便于与 WakaTime 侧记录对照) */
+  batchId?: string
+  /* 发送时该批条目已实际发送过的次数(0 表示首次发送), 即此前重试次数 */
+  retryCount?: number
+  /* 稳定错误分类(旧记录可能没有, 界面回退到错误原文匹配) */
+  errorKind?: ReportErrorKind
 }
 
 /* 待发送心跳状态:队列 + 失败任务 + 上报记录(落盘用,重启后继续推送) */
@@ -92,14 +113,20 @@ export interface TransmissionStatus {
   failed: number
   /* 最近一次推送成功的时刻(Unix 毫秒), 从未成功为 null */
   lastSuccessAt: number | null
-  /* 凭证被服务端拒绝时的原因与时刻, 当前未被拒为 null */
-  rejected: { message: string; at: number } | null
+  /* 凭证被服务端拒绝时的原因, 时刻与稳定错误类别, 当前未被拒为 null */
+  rejected: { message: string; at: number; kind: ReportErrorKind } | null
+}
+
+/* 入队可选的发送时机控制: notBefore 用于同会话聚合窗口, 让聚合中的心跳先落队持久化但到期前不发送 */
+export interface HeartbeatEnqueueOptions {
+  /* 最早可发送时刻(Unix 毫秒); 缺省表示立即可发 */
+  notBefore?: number
 }
 
 /* 心跳引擎对外能力 */
 export interface HeartbeatEngine {
-  /* 入队一条心跳(追加到待发送队列尾部,不立即发送) */
-  enqueue(heartbeat: Heartbeat): void
+  /* 入队一条心跳(追加到待发送队列尾部,不立即发送;notBefore 可延后到期发送) */
+  enqueue(heartbeat: Heartbeat, options?: HeartbeatEnqueueOptions): void
   /* 推送一轮:取队首一批发送,成功出队、可重试失败回队尾、失败耗尽进失败列表;
      返回是否真的发起了一轮(重入保护或队列为空时返回 false, 供调用方区分"已投递"与"没动") */
   push(): Promise<boolean>

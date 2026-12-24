@@ -37,6 +37,25 @@ function signalOf(caller?: AbortSignal): AbortSignal {
   return caller === undefined ? timeout : AbortSignal.any([timeout, caller])
 }
 
+/* 网络层错误分类: 连接被拒/DNS 解析失败等发生在请求发出之前, 属确定性未送达;
+   其余(超时、连接重置、响应读取失败)无法确认服务端是否已收到, 按结果未知处理 */
+const NOT_DELIVERED_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'ERR_INVALID_URL'])
+function isDefinitelyNotDelivered(error: unknown): boolean {
+  const cause = (error as { cause?: { code?: unknown } } | undefined)?.cause
+  return typeof cause?.code === 'string' && NOT_DELIVERED_CODES.has(cause.code)
+}
+
+/* 网络错误摘要: 保留底层 cause 信息便于与 WakaTime 侧日志对照 */
+function networkErrorDetail(error: unknown): string {
+  const typed = error as { message?: unknown; cause?: { code?: unknown; message?: unknown } } | undefined
+  const cause = typed?.cause
+  const code = typeof cause?.code === 'string' ? cause.code : ''
+  const causeMessage = typeof cause?.message === 'string' ? cause.message : ''
+  const base = typeof typed?.message === 'string' ? typed.message : String(error)
+  const detail = [base, code, causeMessage].filter((part) => typeof part === 'string' && part !== '').join(' | ')
+  return detail
+}
+
 export class FetchHttpClient implements HttpClient {
   async request<T = unknown>(path: string, options: RequestOptions = {}): Promise<T> {
     const url = path.startsWith('http') ? path : `${WAKATIME_API_BASE}${path}`
@@ -63,11 +82,17 @@ export class FetchHttpClient implements HttpClient {
            调用方的取消信号与超时信号合并, 取消时底层 fetch 一并中止 */
         response = await fetch(url, { ...init, signal: signalOf(options.signal) })
       } catch (error) {
-        /* 调用方取消:不再重试,直接上抛 */
-        if (options.signal?.aborted) throw new WakaTimeError(0, 'request aborted')
-        /* 网络层失败:按服务器错误对待,进入重试 */
+        /* 调用方取消:不再重试,直接上抛;取消时代码可能已发出部分请求,按结果未知处理 */
+        if (options.signal?.aborted) throw new WakaTimeError(0, 'request aborted', undefined, { kind: 'unknown', uncertain: true })
+        /* 网络层失败:按服务器错误对待,进入重试;最终失败区分确定性未送达与结果未知 */
         const last = attempt > maxRetries
-        if (last) throw new WakaTimeError(0, `Network request failed: ${(error as Error).message}`)
+        if (last) {
+          const uncertain = !isDefinitelyNotDelivered(error)
+          throw new WakaTimeError(0, `Network request failed: ${networkErrorDetail(error)}`, undefined, {
+            ...(uncertain ? { kind: 'unknown' as const } : {}),
+            uncertain,
+          })
+        }
         await this.backoff(attempt)
         continue
       }
@@ -75,12 +100,19 @@ export class FetchHttpClient implements HttpClient {
       /* 2xx:解析 JSON 返回. 2xx 却不是 JSON 时按错误处理:
          登录页、门户/代理拦截页、HTML 错误页都可能回 200, 当成成功会让整批心跳被静默丢弃 */
       if (response.status >= 200 && response.status < 300) {
-        const text = await response.text()
+        let text: string
+        try {
+          text = await response.text()
+        } catch (error) {
+          /* 状态码已到但响应体丢失: 无法确认服务器是否已处理请求体, 按结果未知上抛 */
+          throw new WakaTimeError(0, `Network response lost: ${networkErrorDetail(error)}`, undefined, { kind: 'unknown', uncertain: true })
+        }
         if (!text) return undefined as T
         try {
           return JSON.parse(text) as T
         } catch {
-          throw new WakaTimeError(response.status, 'WakaTime API returned a non-JSON response')
+          /* 2xx 却不是 JSON(多为网关/门户改写响应): 请求可能已被处理, 同样按结果未知 */
+          throw new WakaTimeError(response.status, 'WakaTime API returned a non-JSON response', undefined, { kind: 'unknown', uncertain: true })
         }
       }
 
@@ -119,7 +151,9 @@ export class FetchHttpClient implements HttpClient {
       } catch {
         /* 错误体不是 JSON,保留状态码摘要 */
       }
-      throw new WakaTimeError(response.status, message, code)
+      /* 5xx 无法确认服务端是否已处理请求体(网关超时/上游中断等), 按结果未知标记; 4xx 属明确拒绝 */
+      const uncertain = response.status >= 500
+      throw new WakaTimeError(response.status, message, code, uncertain ? { kind: 'unknown', uncertain: true } : undefined)
     }
   }
 

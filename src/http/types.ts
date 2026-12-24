@@ -3,18 +3,28 @@
  * 作者: JularDepick
  */
 
+/* WakaTime API 错误分类: bulk-shape 表示批量响应形状/条数异常(按次数有界重试),
+   unknown 表示结果未知(超时/响应丢失/5xx, 服务端可能已接收, 重发前需延迟) */
+export type WakaTimeErrorKind = 'bulk-shape' | 'unknown'
+
 /* WakaTime API 错误:携带 HTTP 状态与响应体摘要 */
 export class WakaTimeError extends Error {
   /* HTTP 状态码,网络层失败时为 0 */
   readonly status: number
   /* 响应体中的错误码(如有) */
   readonly code?: string
+  /* 失败分类(可选, 不影响既有基于状态的判定) */
+  readonly kind?: WakaTimeErrorKind
+  /* 本次失败的结果是否未知(服务端可能已处理) */
+  readonly uncertain: boolean
 
-  constructor(status: number, message: string, code?: string) {
+  constructor(status: number, message: string, code?: string, details?: { kind?: WakaTimeErrorKind, uncertain?: boolean }) {
     super(message)
     this.name = 'WakaTimeError'
     this.status = status
     this.code = code
+    this.kind = details?.kind
+    this.uncertain = details?.uncertain === true
   }
 }
 

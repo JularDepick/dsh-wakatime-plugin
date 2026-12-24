@@ -164,17 +164,31 @@ export const REQUEST_TIMEOUT_MS = 30000
 /* 云端同步的重试次数:同步是交互路径(界面按钮与凭证变更后的自动重同步),
    服务端持续 5xx 时不该把界面挂到数分钟, 失败交给缓存与手动刷新兜底 */
 export const SYNC_MAX_RETRIES = 1
-/* 心跳上报的重试次数:整批心跳在单次请求内重发会放大重复上报(服务端可能已收到),
-   推送失败时整批回队尾由下一轮重新推送, 故单次请求内只补一次即可 */
-export const HEARTBEAT_MAX_RETRIES = 1
+/* 心跳上报不在 HTTP 层内部重试: 单次请求内重发与队列下一轮重发叠加会放大重复心跳,
+   网络/5xx/超时统一由队列层按结果是否未知分别处理 (结果未知延迟重发) */
+export const HEARTBEAT_MAX_RETRIES = 0
+/* 结果未知重试的基础等待与上限(毫秒): 超时、响应丢失、5xx 这类无法确认服务端是否已收货的失败,
+   按连续未知次数指数退避后再重发; 等待时刻随条目持久化, 进程被杀后重启也不会无条件立即重发 */
+export const UNKNOWN_RESULT_RETRY_BASE_MS = 30_000
+export const UNKNOWN_RESULT_RETRY_MAX_MS = 300_000
+/* 批量响应形状异常的原始响应摘要截断长度与异常重试退避(毫秒) */
+export const BULK_RESPONSE_SUMMARY_LIMIT = 240
+export const BULK_RESPONSE_RETRY_DELAY_MS = 30_000
 /* 账号名解析失败的负缓存时长(毫秒):避免每次状态查询都外呼注定失败的资料接口 */
 export const USER_PROFILE_FAILURE_TTL_MS = 3_600_000
 /* 状态查询里账号名解析的超时(毫秒):离线时不能把界面卡在 30 秒的请求超时上 */
 export const USER_PROFILE_STATUS_TIMEOUT_MS = 3_000
-/* 补报周期(毫秒):单队列多挂一个更高频的推送轮 */
+/* 补报周期(毫秒):单队列多挂一个更高频的推送轮, 不受 reportInterval 约束(README 与配置注释需同步说明) */
 export const OFFLINE_FLUSH_INTERVAL_MS = 30000
 /* 上报记录日志保留条数(调试级,Web 展示) */
 export const REPORT_LOG_LIMIT = 50
+/* 同会话心跳窗口(毫秒): 采集面把同一会话窗口内的多条 assistant/message 的 Token 与提示词增量
+   聚合为一条 AI 心跳, 队列层也用同一窗口对同身份 (entity/type/category/project/branch) 的条目做跨秒归并,
+   窗口内保留时间较早的心跳并累加计数. 取 120 秒对齐官方“同一文件未变化时至少间隔 2 分钟”的建议,
+   并与 wakatime-cli 实测同会话 app 心跳在数秒到数十秒后被判重复的现象保持安全间隔 */
+export const HEARTBEAT_WINDOW_MS = 120_000
+/* 事件去重持久化上限: 每个会话记录已处理过的最大 event.seq(随数据文件落盘), 会话表按最近活跃序保留最近这些会话 */
+export const EVENT_DEDUPE_SESSION_LIMIT = 512
 
 /* 数位分隔符的每组位数:千位 3 位一组,万位 4 位一组,统一插入英文逗号 */
 export const DIGIT_GROUP_SIZES = { thousand: 3, myriad: 4 } as const
@@ -183,9 +197,7 @@ export const DIGIT_GROUP_SIZES = { thousand: 3, myriad: 4 } as const
 export const HEARTBEAT_CATEGORY_AI = 'ai coding'
 export const HEARTBEAT_CATEGORY_TOOL = 'debugging'
 
-/* AI 会话全局标识:全部心跳归为一个整体 AI 会话,不再按 DSH 会话分开;
-   取插件名称的合法标识(下划线形式,符合 WakaTime 字段约束) */
-export const AI_SESSION_GLOBAL_ID = 'dsh_waka_time_plugin'
+/* AI 会话标识直接使用真实 DSH 会话 id: 同一会话跨重启稳定, 不同会话不再归并到同一个 ai_session */
 
 /* 提示词 Token 估算系数:字符数 ÷ 系数 ≈ Token 数(无官方 tokenizer 时的近似口径) */
 export const PROMPT_TOKEN_ESTIMATE_DIVISOR = 1.5
@@ -228,6 +240,15 @@ export const ENV_XDG_CONFIG_HOME = 'XDG_CONFIG_HOME'
 export const ENV_DEBUG = 'WAKATIME_DEBUG'
 /* 覆盖凭证配置目录(测试与自托管场景使用) */
 export const ENV_CONFIG_DIR = 'WAKATIME_CONFIG_DIR'
+/* 多 profile 共享队列的发送所有权租约: 同一数据目录同一时刻只有一个进程推送;
+   租约文件与配置/数据同目录, TTL 大于一次长请求与续期抖动, 续期间隔留出充足余量 */
+export const DELIVERY_LEASE_FILE_NAME = 'delivery.json'
+export const DELIVERY_LOCK_FILE_NAME = 'delivery.lock'
+export const DELIVERY_LEASE_TTL_MS = 60_000
+export const DELIVERY_LEASE_RENEW_MS = 10_000
+/* 已送达或被窗口归并掉的旧键墓碑保留时长(毫秒): 覆盖其它 profile 进程的陈旧内存视图,
+   过期后自动清理, 避免长期占用数据文件 */
+export const RETIRED_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000
 /* dsh home 覆盖项(默认 home 推导用,与 dsh 本体的 DSH_HOME 对齐) */
 export const ENV_DSH_HOME = 'DSH_HOME'
 
