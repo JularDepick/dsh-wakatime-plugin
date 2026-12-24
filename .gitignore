@@ -1,6 +1,7 @@
 # Agent Runtime
 # AGENTS.md 与 version.index.md 自项目初始化起即入库(见项目信息文档「文档入库策略」), 不作为忽略项
 AGENTS.project.md
+AGENTS.template.md
 
 # temporary
 temp/
