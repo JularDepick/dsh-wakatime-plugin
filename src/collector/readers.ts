@@ -2,8 +2,8 @@
  * 会话数据读取(官方能力优先,自实现兜底)
  * 作者: JularDepick
  *
- * 采集面用到的每项数据都先走 dsh 官方已有的读取能力(0.2.2 起全部具备, 本插件的支持区间以它
- * 为下界):官方读取器随宿主升级同步维护,口径与宿主内部实现一致;官方读取器抛错或取不到值时,
+ * 采集面用到的每项数据都先走 dsh 官方已有的读取能力(当前支持范围内的宿主均具备):
+ * 官方读取器随宿主升级同步维护,口径与宿主内部实现一致;官方读取器抛错或取不到值时,
  * 回退到本文件的自实现扫描(自实现方法保留不删除,仅作兜底,不再作为主路径):
  * - 首个输出 token 时刻: 官方 assistantStreamFirstTokenTime → 自实现按计时流打包
  *   规则(time0 + dt 前缀和)还原
@@ -12,7 +12,7 @@
  * - 提示词长度: 官方 session.deriveEventMessage(event)(含插件注册的消息投影)
  *   → 官方模块函数 deriveEventMessage(event) → 自实现直接读 event.data.content
  * - PTC 子调用: PTC 程序内的工具调用不走 tool/call, 而是 tool/ptc-dispatch
- *   (0.2.2 线的 PTC 执行器已声明该事件, 0.3.0 起默认预设启用 PTC), 该事件由
+ *   (当前支持范围内的默认预设启用 PTC), 该事件由
  *   本文件按结构化最小面收窄读取
  */
 
@@ -57,7 +57,7 @@ export function readPromptLength(session: Session, event: SessionEvent<'user/mes
 
 /* PTC 子调用: PTC 程序内的工具调用不落 tool/call, 而是 tool/ptc-dispatch 与
    tool/ptc-dispatch-start; 事件的类型与载荷由 PTC 工具注册表/执行器包声明并合并进
-   事件集合(0.2.2 线已有, 0.3.0 起默认预设启用 PTC), 本插件不依赖该包,
+   事件集合(当前支持范围内的默认预设启用 PTC), 本插件不依赖该包,
    故按结构化最小面收窄读取 */
 export interface PtcDispatch {
   /* 被调工具名(作为调试心跳的实体名) */

@@ -224,8 +224,9 @@ export const WEB_RETRY_PATH = '/api/wakatime/retry'
 /* 手动迁移旧版(0.3.0)数据: 界面上的红字提示点击后触发 */
 export const WEB_MIGRATE_PATH = '/api/wakatime/migrate'
 
-/* WakaTime 官方客户端配置文件(写入槽 API Key 的回退来源) */
+/* WakaTime 官方客户端配置文件(写入槽 API Key 的回退来源): 主目录与 WAKATIME_HOME 用带点的旧名, XDG 目录用无点新名 */
 export const WAKATIME_CFG_FILE_NAME = '.wakatime.cfg'
+export const WAKATIME_XDG_CFG_FILE_NAME = 'wakatime.cfg'
 export const WAKATIME_CFG_SECTION = 'settings'
 
 /* 环境变量 */

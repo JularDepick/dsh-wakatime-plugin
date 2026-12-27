@@ -14,7 +14,7 @@
 
 > 说明:本目录仅收录 `docs/user/develop/` 下的文档。原文档中指向仓其他路径的链接(如 `README.zh.md`、`cordis-tutorial/`、`subsystems/`、`capability-seams.md`、`cookbook/`、`apps/cli/`、`packages/` 等)不在本次下载范围内,如需参考请前往[官方仓库](https://github.com/deepseek-ai/deepseek-harness)查看原路径。
 >
-> 各篇同目录的 `.i18n.yaml` 是上游仓库的双语一致性记录(按标题分节记录中英两版的哈希),随文档原样收录,与本项目自身的翻译机制(`docs/tech-spec/i18n.ini.md`)无关。
+> 各篇同目录的 `.i18n.yaml` 是上游仓库的双语一致性记录(按标题分节记录中英两版的哈希),随文档原样收录,与本项目自身的翻译机制(`docs/tech-spec/translation-ini.md`)无关。
 
 ## 基础(basic)
 

@@ -11,7 +11,7 @@
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
-import { ENV_WAKATIME_HOME, ENV_XDG_CONFIG_HOME, WAKATIME_CFG_FILE_NAME, WAKATIME_CFG_SECTION } from '../constants'
+import { ENV_WAKATIME_HOME, ENV_XDG_CONFIG_HOME, WAKATIME_CFG_FILE_NAME, WAKATIME_CFG_SECTION, WAKATIME_XDG_CFG_FILE_NAME } from '../constants'
 
 /* 单个候选文件的读取结果: 缺失与读失败要区分, 读失败不触发 XDG 回退 */
 type CfgReadResult =
@@ -50,7 +50,7 @@ async function readMainCfgText(): Promise<string | null> {
   const legacy = await readCfgFile(join(home, WAKATIME_CFG_FILE_NAME))
   /* ~/.wakatime.cfg 存在但读不出时不回退 XDG, 避免把权限问题误当成"未配置" */
   if (legacy.kind !== 'missing') return legacy.kind === 'ok' ? legacy.text : null
-  const xdg = await readCfgFile(join(xdgConfigHome(home), 'wakatime', WAKATIME_CFG_FILE_NAME))
+  const xdg = await readCfgFile(join(xdgConfigHome(home), 'wakatime', WAKATIME_XDG_CFG_FILE_NAME))
   return xdg.kind === 'ok' ? xdg.text : null
 }
 

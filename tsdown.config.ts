@@ -6,17 +6,19 @@
  * 翻译 ini 随产物复制到 dist/ 根。
  * client 面:浏览器 bundle(dist/client.js),格式为
  * window.__ModuleLoader__.load({ id, factory }) 的 CJS 包装,
- * 平台模块 external、其余内联,CSS Modules 经 lightningcss 内联注入。
+ * 平台模块 external、其余内联;CSS Modules 经 lightningcss 编译为类名映射,
+ * 样式文本经官方模块元数据 meta.stylesheets 交由宿主渲染器安装/回收。
  * 产物格式细节与机制说明见 docs/tech-spec/dsh-web-tab-experience.md。
  */
 
+import { readdirSync, readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { basename, dirname, relative, resolve as resolvePath } from 'node:path'
+import { dirname, relative, resolve as resolvePath } from 'node:path'
 import { defineConfig } from 'tsdown'
 import { transform } from 'lightningcss'
 
 /* 浏览器平台模块:共享基座(= 外壳冻结模块表 + immediately 层应答)里的词,
-   client 产物以此为 external。0.3.0-rc.1 复核:外壳冻结表为 cordis/zod/
+   client 产物以此为 external。支持范围内的 0.3.0/0.4.0 线共用该基座:外壳冻结表为 cordis/zod/
    dsh-client-store(见 web-frontend 的 staticModules),react 家族由 ui-react
    的 provides 应答(react、react/jsx-runtime、react-dom、react-dom/client、
    @tanstack/react-virtual),ui-slots/ui-primitives/ui-dockkit 各自以
@@ -30,8 +32,7 @@ const PLATFORM_MODULES = [
   '@deepseek-ai/dsh-client-ui-dockkit',
 ] as const
 
-/* 0.1.5 起 dsh-client-runtime 拆分(dsh-client-connection/resources/modules),
-   不再有官方 client 外部豁免词 */
+/* 平台共享基座之外的 @deepseek-ai/* 不允许值导入 */
 const CLIENT_EXTERNALS: readonly string[] = [...PLATFORM_MODULES]
 
 /* CSS Modules 虚拟 id 包装:后缀不能是 .css,否则被 tsdown 自带 css 管线接管 */
@@ -51,10 +52,23 @@ const purityPlugin = {
   },
 }
 
-/* CSS Modules 内联插件:lightningcss 编译 + 注入 <style data-plugin> */
-function cssModulesPlugin(pluginId: string) {
+/* CSS Modules 插件:lightningcss 编译出类名映射与样式文本;
+   样式文本不进模块副作用, 由下方 meta.stylesheets 注册给宿主渲染器 */
+function compileCssModule(fileId: string, source: Buffer | string) {
+  const { code, exports: cssExports } = transform({
+    filename: fileId,
+    code: source,
+    cssModules: { pattern: '[hash]_[local]' },
+    minify: true,
+  })
+  const classMap: Record<string, string> = {}
+  for (const [local, exp] of Object.entries(cssExports ?? {})) classMap[local] = exp.name
+  return { css: code.toString(), classMap }
+}
+
+function cssModulesPlugin() {
   return {
-    name: 'dsh-css-modules-inline',
+    name: 'dsh-css-modules',
     resolveId(source: string, importer: string | undefined) {
       if (!source.endsWith('.module.css')) return null
       const abs = importer !== undefined ? resolvePath(dirname(importer), source) : source
@@ -66,33 +80,29 @@ function cssModulesPlugin(pluginId: string) {
       if (!virtualId.startsWith(CSS_VIRTUAL_PREFIX)) return null
       const fileId = resolvePath(process.cwd(), virtualId.slice(CSS_VIRTUAL_PREFIX.length, -CSS_VIRTUAL_SUFFIX.length))
       this.addWatchFile(fileId)
-      const source = await readFile(fileId)
-      const { code, exports: cssExports } = transform({
-        filename: fileId,
-        code: source,
-        cssModules: { pattern: '[hash]_[local]' },
-        minify: true,
-      })
-      const classMap: Record<string, string> = {}
-      for (const [local, exp] of Object.entries(cssExports ?? {})) classMap[local] = exp.name
-      const tagId = `${pluginId}/${basename(fileId)}`
-      return [
-        `const css = ${JSON.stringify(code.toString())};`,
-        `const tagId = ${JSON.stringify(tagId)};`,
-        'if (typeof document !== \'undefined\' && document.querySelector(\'style[data-plugin-css=\' + JSON.stringify(tagId) + \']\') === null) {',
-        '  const tag = document.createElement(\'style\');',
-        `  tag.dataset.plugin = ${JSON.stringify(pluginId)};`,
-        '  tag.dataset.pluginCss = tagId;',
-        '  tag.textContent = css;',
-        '  document.head.appendChild(tag);',
-        '}',
-        `export default ${JSON.stringify(classMap)};`,
-      ].join('\n')
+      const { classMap } = compileCssModule(fileId, await readFile(fileId))
+      return `export default ${JSON.stringify(classMap)};`
     },
   }
 }
 
 const NODE_ENV = process.env.NODE_ENV ?? 'production'
+
+/* 每次输出构建时重新读取并编译客户端样式表: watch 重建拿到的是当前 CSS, 不是启动快照.
+   以官方模块元数据格式提供: 路径相对包根, 文本延迟到渲染器读取 */
+function buildClientMeta(): string {
+  const clientDir = resolvePath(process.cwd(), 'src/client')
+  const files = (readdirSync(clientDir, { recursive: true, encoding: 'utf8' }) as string[])
+    .filter((name) => name.endsWith('.module.css'))
+    .map((name) => resolvePath(clientDir, name))
+    .sort()
+  const stylesheets = files.map((fileId) => {
+    const packagePath = relative(process.cwd(), fileId).replaceAll('\\', '/')
+    const { css } = compileCssModule(fileId, readFileSync(fileId))
+    return `${JSON.stringify(packagePath)}: { text: () => ${JSON.stringify(css)} }`
+  }).join(', ')
+  return `() => ({ stylesheets: { ${stylesheets} } })`
+}
 
 export default defineConfig([
   /* host 面(节点端) */
@@ -124,10 +134,10 @@ export default defineConfig([
       'import.meta.env': JSON.stringify({ MODE: NODE_ENV }),
     },
     noExternal: (id: string) => (CLIENT_EXTERNALS.includes(id) ? undefined : true),
-    plugins: [purityPlugin, cssModulesPlugin('dsh-wakatime-plugin')],
+    plugins: [purityPlugin, cssModulesPlugin()],
     outputOptions: {
       entryFileNames: 'client.js',
-      banner: 'window.__ModuleLoader__.load({ id: "dsh-wakatime-plugin", factory: (require) => {',
+      banner: () => `window.__ModuleLoader__.load({ id: "dsh-wakatime-plugin", meta: ${buildClientMeta()}, factory: (require) => {`,
       footer: 'return module.exports; } });',
       intro: 'var module = { exports: {} }; var exports = module.exports;',
     },

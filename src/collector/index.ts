@@ -279,8 +279,7 @@ export class SessionEventCollector {
         const usage = readUsage(event, this.options.logger)
         const promptLength = this.promptLengths.get(session.id) ?? 0
         this.options.stats.recordAssistant(session.id, usage, promptLength)
-        /* 结算该步思考时长(首 token − 步骤开始):0.1.5 起 assistant/chunk
-           事件移除,assistant/message 自带计时流 stream,首个输出 token 时刻
+        /* 结算该步思考时长(首 token − 步骤开始):assistant/message 自带计时流 stream,首个输出 token 时刻
            经 readers 读取(官方读取器优先,自实现兜底) */
         const key = stepKey(session.id, event.data.turn, event.data.step)
         const timing = this.stepTimings.get(key)
@@ -307,8 +306,8 @@ export class SessionEventCollector {
         break
       }
       default: {
-        /* PTC 子调用: PTC 程序内的工具调用落 tool/ptc-dispatch(0.2.2 线已存在该事件,
-           0.3.0 起默认预设启用 PTC), 与 tool/call 同样按工具心跳计价,
+        /* PTC 子调用: PTC 程序内的工具调用落 tool/ptc-dispatch(支持范围内的默认预设启用 PTC),
+           与 tool/call 同样按工具心跳计价,
            否则 PTC 会话里的工具活动整体漏记 */
         const ptc = readPtcDispatch(event, this.options.logger)
         if (ptc !== undefined) this.recordToolCall(session, event.time, ptc.name)

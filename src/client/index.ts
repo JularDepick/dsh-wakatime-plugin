@@ -6,8 +6,8 @@
  * Agent 协作战绩、双槽凭证管理与配置区(读写均经小后端代理)。
  * 语言跟随 dsh web UI 语言切换(zh/en 字典)。
  * 注册模式与官方 ui-trajectory 相同。
- * (0.1.5 起 dsh-client-runtime 拆分,client 上下文即 cordis Context,
- * slots 声明来自 dsh-client-ui-renderer)
+ * (client 上下文即 cordis Context, slots 声明来自 dsh-client-ui-renderer,
+ * 类型扩展经 dsh-client-ui-slots/client 合并)
  */
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -22,7 +22,7 @@ import { en, zh, type WakatimeKey } from './locales.ts'
 
 export { WakatimeTab }
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** WakaTime 标签页文案 */
     wakatime: WakatimeKey
