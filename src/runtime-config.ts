@@ -117,17 +117,19 @@ export class RuntimeConfig {
   }
 
   private async persist(patch: WebConfigPatch): Promise<void> {
-    const stored = await this.configManager.load()
-    /* 只落本次显式改动的键: 把全部配置项都写进 settings 会让之后修改 cordis.yml 静默失效 */
-    const settings: StoredSettings = { ...(stored?.settings ?? {}) }
-    for (const key of Object.keys(patch) as (keyof WebConfigPatch)[]) {
-      const value = patch[key]
-      if (value !== undefined) (settings as Record<string, unknown>)[key] = value
+    /* 只提交本次显式改动的键, 由配置管理器持锁重读磁盘后逐键合并:
+       先 load 再整块 save 会把 load 之后其它 profile 刚改的其它键按旧快照写回 */
+    const manager = this.configManager as Partial<ConfigManager>
+    if (typeof manager.updateSettings === 'function') {
+      await manager.updateSettings(patch)
+      return
     }
+    /* 仅实现旧接口的最小替身: 只提交本次补丁键, 让按时间戳的按键合并保留磁盘上的其它键 */
+    const stored = await this.configManager.load()
     await this.configManager.save({
-      ...(stored ?? { version: CONFIG_FILE_VERSION, settings }),
+      ...(stored ?? { version: CONFIG_FILE_VERSION, settings: {} }),
       version: CONFIG_FILE_VERSION,
-      settings,
+      settings: patch as StoredSettings,
       settingsUpdatedAt: Date.now(),
     })
   }

@@ -69,6 +69,13 @@ export interface StoredConfig {
   settings: StoredSettings
 }
 
+/* refreshState() 的结果: changed=false 表示磁盘未变(沿用调用方缓存);
+   changed=true 时 config 是当前可用的最新配置, null 表示磁盘已无可用配置(缺失/不可读/损坏/未来结构) */
+export interface ConfigRefreshResult {
+  changed: boolean
+  config: StoredConfig | null
+}
+
 /* 配置管理器对外能力 */
 export interface ConfigManager {
   /* 读取配置,不存在时返回 null;旧结构在此完成一次性迁移 */
@@ -77,6 +84,11 @@ export interface ConfigManager {
   save(config: StoredConfig): Promise<StoredConfig>
   /* 检测其它进程是否改过文件(mtime 变化), 有变化时返回合并后的配置, 否则返回 null */
   refresh(): Promise<StoredConfig | null>
+  /* 与 refresh 同源, 但区分"磁盘未变"与"已无可用配置": 认证层据此清空或重载凭证缓存.
+     force=true 时忽略 mtime 缓存强制重读(异步解析账号名后需要按磁盘最新内容核对读取槽) */
+  refreshState(force?: boolean): Promise<ConfigRefreshResult>
+  /* 只按补丁更新 settings 的键: 持锁重读磁盘后只覆盖补丁里的键, 其余键保留磁盘最新值 */
+  updateSettings(patch: Partial<StoredSettings>): Promise<StoredConfig>
   /* 当前是否只读运行(磁盘结构版本高于本插件支持版本时禁止写盘): 供状态接口与界面提示 */
   isReadOnly(): boolean
   /* 最近一次读取是否因权限/占用失败(文件可能存在且带凭证) */

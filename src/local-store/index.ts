@@ -37,7 +37,7 @@ import { archiveFileWithPath, cleanupStaleTempFiles, fileMtime, readJsonFileStat
 import type { StatsTotals } from '../stats'
 import type { CloudSummary } from '../sync'
 import { mergeStore } from './merge'
-import { emptyStore, normalizeStore } from './normalize'
+import { emptyStore, normalizeCloud, normalizeStore } from './normalize'
 import type { StoreFile } from './types'
 
 /* 锁参数:与配置文件共用同一套等待策略 */
@@ -256,7 +256,8 @@ export class LocalStore {
 
   /* 写入云端快照 */
   setCloud(cloud: CloudSummary | null): void {
-    this.data.cloud = cloud
+    /* 出口统一归一: 非数值/非法字段按 0 处理, 不让 NaN 进入内存快照与战绩视图 */
+    this.data.cloud = cloud === null ? null : normalizeCloud(cloud)
     /* 主动清空必须记成"作废": 只让本进程没有快照的话, 合并时会从磁盘把旧账号的快照读回来 */
     this.cloudCleared = cloud === null
     this.touch()
@@ -286,10 +287,36 @@ export class LocalStore {
   markRetired(entries: readonly PendingHeartbeatEntry[]): void {
     if (entries.length === 0) return
     const now = Date.now()
-    for (const entry of entries) this.data.retired[heartbeatMergeKeyOf(entry)] = now
-    /* 内存表同样按保留期裁剪: 否则长驻进程持续送达会让 retired 单调增长, 视图/共享合并每次都要遍历全表 */
-    if (now - this.retiredPrunedAt >= 60_000 || Object.keys(this.data.retired).length > 4096) this.pruneRetired(now)
+    for (const entry of entries) {
+      const key = heartbeatMergeKeyOf(entry)
+      /* 墓碑时刻至少覆盖被退役条目自身的入队时刻: 入队时间可能因 retireClock 前进而略晚于当前时钟 */
+      const stamp = Math.max(now, Number.isFinite(entry.enqueuedAt) ? entry.enqueuedAt : 0)
+      this.data.retired[key] = Math.max(this.data.retired[key] ?? 0, stamp)
+    }
+    this.pruneRetiredIfNeeded(now)
     this.touch()
+  }
+
+  /* 登记失败任务删除墓碑(手动重试/超限淘汰): 其它 profile 的陈旧失败列表不能把已处理的失败任务插回 */
+  markFailedRetired(ids: readonly string[]): void {
+    const list = ids.filter((id) => typeof id === 'string' && id !== '')
+    if (list.length === 0) return
+    const now = Date.now()
+    const failedRetired = this.data.failedRetired ?? (this.data.failedRetired = {})
+    for (const id of list) failedRetired[id] = Math.max(failedRetired[id] ?? 0, now)
+    this.pruneRetiredIfNeeded(now)
+    this.touch()
+  }
+
+  /* 失败任务 id 是否已有删除墓碑(按合并视图判断) */
+  isFailedTaskRetired(id: string): boolean {
+    return this.view().failedRetired?.[id] !== undefined
+  }
+
+  /* 内存墓碑表同样按保留期裁剪: 否则长驻进程持续退役会让表单调增长, 视图/共享合并每次都要遍历全表 */
+  private pruneRetiredIfNeeded(now: number): void {
+    const failedSize = Object.keys(this.data.failedRetired ?? {}).length
+    if (now - this.retiredPrunedAt >= 60_000 || Object.keys(this.data.retired).length > 4096 || failedSize > 4096) this.pruneRetired(now)
   }
 
   /* 裁剪超过保留期的墓碑(内存态与合并输出保持一致) */
@@ -297,6 +324,12 @@ export class LocalStore {
     const cutoff = now - RETIRED_TOMBSTONE_TTL_MS
     for (const [key, stamp] of Object.entries(this.data.retired)) {
       if (typeof stamp !== 'number' || !Number.isFinite(stamp) || stamp <= cutoff) delete this.data.retired[key]
+    }
+    const failedRetired = this.data.failedRetired
+    if (failedRetired !== undefined) {
+      for (const [id, stamp] of Object.entries(failedRetired)) {
+        if (typeof stamp !== 'number' || !Number.isFinite(stamp) || stamp <= cutoff) delete failedRetired[id]
+      }
     }
     this.retiredPrunedAt = now
   }
@@ -548,6 +581,7 @@ export class LocalStore {
         this.diskView = merged
         /* 合并输出已按 TTL 裁剪墓碑, 同步回内存表避免长期累积 */
         this.data.retired = merged.retired
+        this.data.failedRetired = merged.failedRetired ?? {}
         this.retiredPrunedAt = Date.now()
         this.cloudCleared = false
         this.persistRetryDelay = 0

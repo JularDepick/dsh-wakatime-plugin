@@ -74,6 +74,10 @@ const PATCH_FIELDS: Record<keyof WebConfigPatch, { type: 'boolean' | 'string' | 
 /* 挂载 Web UI 路由;返回的清理函数随插件卸载调用 */
 export function attachWebUi(ctx: Context, deps: WebUiDeps): void {
   let disposeRoutes: (() => void) | undefined
+  /* 凭证代次: 每次凭证变更(保存/清除)递增. 同步响应若跨了代次就不能落盘, 否则旧账号的云端数据会串号 */
+  const credentialGate = { generation: 0 }
+  const offCredentialChange = deps.auth.onChange(() => { credentialGate.generation += 1 })
+  ctx.effect(() => () => { offCredentialChange() })
 
   const registerRoutes = (): void => {
     const webServer = ctx.get('webServer', false) as WebServerLike | undefined
@@ -114,7 +118,7 @@ export function attachWebUi(ctx: Context, deps: WebUiDeps): void {
       disposers.push(webServer.register({ kind: 'exact', path: WEB_CREDENTIAL_CLEAR_PATH, handler: safe((req, res) => handleCredentialClear(req, res, deps)) }))
       disposers.push(webServer.register({ kind: 'exact', path: WEB_LOGS_PATH, handler: safe((req, res) => handleLogs(req, res, deps)) }))
       disposers.push(webServer.register({ kind: 'exact', path: WEB_RETRY_PATH, handler: safe((req, res) => handleRetry(req, res, deps)) }))
-      disposers.push(webServer.register({ kind: 'exact', path: WEB_SYNC_PATH, handler: safe((req, res) => handleSync(req, res, deps)) }))
+      disposers.push(webServer.register({ kind: 'exact', path: WEB_SYNC_PATH, handler: safe((req, res) => handleSync(req, res, deps, credentialGate)) }))
       disposers.push(webServer.register({ kind: 'exact', path: WEB_MIGRATE_PATH, handler: safe((req, res) => handleMigrate(req, res, deps)) }))
     } catch (error) {
       for (const dispose of disposers) {
@@ -156,7 +160,8 @@ async function handleStatus(req: IncomingMessage, res: ServerResponse, deps: Web
   }
   /* 其它 profile 进程可能刚写过数据:先按 mtime 并入, 界面立即看到对方增量 */
   await deps.store.reloadIfChanged()
-  const status = await deps.auth.getStatus({ resolveAccount: false })
+  /* 解析账号名(已缓存时直接返回, 未缓存时最多等一次资料请求): Web 状态要与 wakatime_status 同口径 */
+  const status = await deps.auth.getStatus()
   const config = deps.runtimeConfig.get()
   /* 检测到旧版数据时带上来源, 界面据此显示迁移提示 */
   const legacy = deps.store.legacyStatus()
@@ -458,7 +463,7 @@ async function handleRetry(req: IncomingMessage, res: ServerResponse, deps: WebU
 
 /* 云端同步:拉取 summaries AI 聚合写入本地数据,返回解析后的战绩视图;
    请求头带强制刷新标记时跳过缓存;未配置凭证或失败均返回可读原因 */
-async function handleSync(req: IncomingMessage, res: ServerResponse, deps: WebUiDeps): Promise<void> {
+async function handleSync(req: IncomingMessage, res: ServerResponse, deps: WebUiDeps, credentialGate: { generation: number }): Promise<void> {
   if (req.method !== 'GET') {
     methodNotAllowed(res)
     return
@@ -473,7 +478,14 @@ async function handleSync(req: IncomingMessage, res: ServerResponse, deps: WebUi
   }
   await deps.store.reloadIfChanged()
   const force = isForceRequest(req)
+  const generation = credentialGate.generation
   const data = await deps.sync.sync({ force })
+  /* 等待期间凭证被保存/清除: 这份结果属于旧凭证, 不能写进本地云端快照.
+     与客户端约定的稳定错误码为 credential changed(HTTP 200) */
+  if (generation !== credentialGate.generation) {
+    writeJson(res, 200, { ok: false, error: 'credential changed' } satisfies WebSyncResponse)
+    return
+  }
   if (data !== null) {
     deps.store.setCloud(data)
     const body: WebSyncResponse = { ok: true, data: resolveStatsView(deps.store.snapshot()) }

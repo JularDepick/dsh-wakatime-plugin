@@ -105,6 +105,12 @@ export interface HeartbeatEngineOptions {
   shared?: SharedDeliveryHooks
   /* 旧键退役回调(送达/被窗口归并/被压缩掉): 供调用方写入跨进程墓碑 */
   onRetire?: (entries: PendingHeartbeatEntry[]) => void
+  /* 失败任务退役回调(手动重试/超限淘汰): 供调用方按任务 id 写入删除墓碑, 防止旧快照把失败行插回 */
+  onRetireFailed?: (ids: readonly string[]) => void
+  /* 失败任务是否已被其它进程重试/淘汰(调用方从共享存储的失败任务墓碑读取): 陈旧视图不得再次重试 */
+  isFailedTaskRetired?: (id: string) => boolean
+  /* 自动上报是否仍开启: 关闭时(手动重试仍可推送)本轮结束后释放共享发送租约, 避免停用 owner 持续续期 */
+  autoReportingEnabled?: () => boolean
 }
 
 /* 在途记录: entry 为实时条目(在途期间可继续并入同窗口增量), sent 为已冻结的实际发送快照 */
@@ -191,6 +197,8 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
   private tasks: ReportEntry[] = []
   /* 推送轮重入保护:同一时刻只允许一轮推送 */
   private pushing = false
+  /* 本轮排空是否已被凭证拒绝/限流中止: 交给下一轮定时器再试, 不在同一轮内立即重发 */
+  private drainStopped = false
   /* 在途推送的完成信号(手动重试前等待它结算) */
   private inFlight: Promise<void> | undefined
   /* 在途批次记录: 仍算"未送达". 落盘时若当成已出队, 卸载落盘或进程被杀就会把没确认送达的心跳一起抹掉 */
@@ -323,7 +331,18 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
   private emitRetire(entries: readonly PendingHeartbeatEntry[]): void {
     if (entries.length === 0) return
     this.options.onRetire?.(entries as PendingHeartbeatEntry[])
-    this.retireClock = Math.max(this.retireClock, Date.now())
+    let clock = Date.now()
+    /* 墓碑必须覆盖被退役条目自身的入队时刻: 入队时间可能因 retireClock 前进而略晚于当前时钟 */
+    for (const entry of entries) {
+      if (Number.isFinite(entry.enqueuedAt)) clock = Math.max(clock, entry.enqueuedAt)
+    }
+    this.retireClock = Math.max(this.retireClock, clock)
+  }
+
+  /* 登记失败任务删除墓碑并通知调用方持久化 */
+  private emitRetireFailed(ids: readonly string[]): void {
+    if (ids.length === 0) return
+    this.options.onRetireFailed?.(ids)
   }
 
   /* 推送一轮: 取得(或确认)发送所有权, 拉取共享视图后取队首可发的一批发送并结算结果;
@@ -346,37 +365,47 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
 
   /* push 的实际执行体: 共享协调 + 多批排空循环 */
   private async runPush(): Promise<boolean> {
+    this.drainStopped = false
     const shared = this.options.shared
-    if (shared !== undefined) {
-      try {
-        /* 先拉取一次共享视图: 非 owner 也借此清掉已被其它进程送达的条目并吸收他人新增项 */
-        await this.syncShared()
-        if (!(await shared.acquire())) return false
-        /* 取得所有权后再同步一次: 避免在获取期间旧 owner 刚结算的条目被漏掉 */
-        await this.syncShared()
-      } catch (error) {
-        this.log('warn', `[wakatime] shared queue coordination failed, push skipped this round: ${String(error)}`)
-        return false
-      }
-    }
-    /* 积压高时在同一轮里连续发多批: 每批仍受 bulk 条数上限约束,
-       把排水量抬到与长 PTC 会话的生成速率同量级, 避免队列长期贴着上限被压缩 */
-    let started = false
-    for (let round = 0; round < PUSH_DRAIN_ROUNDS; round += 1) {
-      if (Date.now() < this.breakerOpenUntil) break
+    try {
       if (shared !== undefined) {
-        let owned = false
-        try { owned = await shared.acquire() } catch { owned = false }
-        if (!owned) break
-        /* 每批发出前重新核对共享视图: 数据文件若运行中变为高版本只读, 立即冻结旧共享队列 */
-        try { await this.syncShared() } catch { /* 下一次轮询再核对, 本轮沿用上一次冻结状态 */ }
+        try {
+          /* 先拉取一次共享视图: 非 owner 也借此清掉已被其它进程送达的条目并吸收他人新增项 */
+          await this.syncShared()
+          if (!(await shared.acquire())) return false
+          /* 取得所有权后再同步一次: 避免在获取期间旧 owner 刚结算的条目被漏掉 */
+          await this.syncShared()
+        } catch (error) {
+          this.log('warn', `[wakatime] shared queue coordination failed, push skipped this round: ${String(error)}`)
+          return false
+        }
       }
-      const next = this.batchSize()
-      if (next === 0) break
-      started = true
-      await this.deliverBatch(next)
+      /* 积压高时在同一轮里连续发多批: 每批仍受 bulk 条数上限约束,
+         把排水量抬到与长 PTC 会话的生成速率同量级, 避免队列长期贴着上限被压缩 */
+      let started = false
+      for (let round = 0; round < PUSH_DRAIN_ROUNDS; round += 1) {
+        if (this.drainStopped) break
+        if (!this.options.enabled) break
+        if (Date.now() < this.breakerOpenUntil) break
+        if (shared !== undefined) {
+          let owned = false
+          try { owned = await shared.acquire() } catch { owned = false }
+          if (!owned) break
+          /* 每批发出前重新核对共享视图: 数据文件若运行中变为高版本只读, 立即冻结旧共享队列 */
+          try { await this.syncShared() } catch { /* 下一次轮询再核对, 本轮沿用上一次冻结状态 */ }
+        }
+        const next = this.batchSize()
+        if (next === 0) break
+        started = true
+        await this.deliverBatch(next)
+      }
+      return started
+    } finally {
+      /* 自动上报已关闭时本轮(关闭前已在途或手动重试)结束后交还租约: 否则停用 owner 仍会一直续期阻塞其它 profile */
+      if (shared !== undefined && this.options.autoReportingEnabled !== undefined && !this.options.autoReportingEnabled()) {
+        try { await shared.release() } catch (error) { this.log('warn', `[wakatime] failed to release shared delivery ownership: ${String(error)}`) }
+      }
     }
-    return started
   }
 
   /* 从共享存储拉取视图并吸收. view 为 null 表示磁盘队列当前不可信(高版本只读/待迁移等):
@@ -593,6 +622,8 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
         delete next.unknownAt
         return next
       }))
+      /* 限流: 本轮不再继续排空立即重发, 留待下一轮定时器再试 */
+      this.drainStopped = true
       if (now - this.lastRejectLoggedAt >= CREDENTIAL_REJECT_LOG_INTERVAL_MS) {
         this.lastRejectLoggedAt = now
         this.appendBatchReport({ kind: 'batch', count: rateLimited.length, ok: false, error: 'rate limited', batchId, retryCount, errorKind: 'rateLimit', ...detailOf(rateLimited.map((item) => item.record.entry)) })
@@ -601,6 +632,8 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
     }
     if (rejected.length > 0) {
       this.admitEntries(rejected.map((item) => item.record.entry))
+      /* 凭证被拒: 本轮不再继续排空, 避免同一批无效凭证在单轮内被连发 */
+      this.drainStopped = true
       const message = rejected[0]?.error.message ?? 'credential rejected'
       this.credentialRejected = { message, at: now, kind: reportErrorKind(rejected[0]?.error) }
       if (now - this.lastRejectLoggedAt >= CREDENTIAL_REJECT_LOG_INTERVAL_MS) {
@@ -619,8 +652,9 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
       const unknownCount = retryable.filter((item) => isUnknownResult(item.error)).length
       const suffix = unknownCount > 0 ? ` outcome=unknown(${unknownCount}) delayed` : ''
       this.appendBatchReport({ kind: 'batch', count: retryable.length, ok: false, error: reason, batchId, retryCount, errorKind: reportErrorKind(retryable[0]?.error), ...detailOf(retryable.map((item) => item.record.entry)) })
-      /* 部分成功说明链路是通的, 不计熔断; 只有整批都没送达才累计 */
-      if (retryable.length === records.length) this.noteRetryableFailure()
+      /* 部分成功说明链路是通的, 不计熔断; 整批都是终态载荷错误(400/404/413/422)时是服务端明确拒绝,
+         不是外部故障, 只有至少一项真正可重试失败才累计熔断 */
+      if (retryable.length === records.length && retryable.some((item) => !isTerminalError(item.error))) this.noteRetryableFailure()
       this.log('warn', `[wakatime] push partially failed: ${retryable.length}/${records.length} heartbeats rejected: ${reason}; batch=${batchId} retry=${retryCount}${suffix}`)
     }
   }
@@ -629,6 +663,8 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
   private settleBatchFailure(records: InFlightRecord[], error: unknown, batchId: string, retryCount: number): void {
     if (error instanceof NotAuthenticatedError) {
       this.admitEntries(records.map((record) => record.entry))
+      /* 未配置可用凭证: 本轮不再继续排空重试 */
+      this.drainStopped = true
       const now = Date.now()
       if (now - this.lastRejectLoggedAt >= CREDENTIAL_REJECT_LOG_INTERVAL_MS) {
         this.lastRejectLoggedAt = now
@@ -648,6 +684,7 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
     /* 429 限流不是心跳本身的问题: 整批轮转且不计尝试次数 */
     if (error instanceof WakaTimeError && error.status === 429) {
       this.admitEntries(records.map((record) => record.entry))
+      this.drainStopped = true
       if (now - this.lastRejectLoggedAt >= CREDENTIAL_REJECT_LOG_INTERVAL_MS) {
         this.lastRejectLoggedAt = now
         this.appendBatchReport({ kind: 'batch', count: records.length, ok: false, error: message, batchId, retryCount, errorKind: 'rateLimit', ...detailOf(records.map((record) => record.entry)) })
@@ -657,6 +694,7 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
     }
     if (isCredentialRejected(error)) {
       this.admitEntries(records.map((record) => record.entry))
+      this.drainStopped = true
       this.credentialRejected = { message, at: now, kind: reportErrorKind(error) }
       if (now - this.lastRejectLoggedAt >= CREDENTIAL_REJECT_LOG_INTERVAL_MS) {
         this.lastRejectLoggedAt = now
@@ -736,6 +774,18 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
     if (index < 0) return false
     const [task] = this.failed.splice(index, 1)
     if (!task) return false
+    /* 其它进程已重试/淘汰过该任务: 只清理本进程的陈旧失败行, 不再重复入队 */
+    if (this.options.isFailedTaskRetired?.(id) === true) {
+      this.emitRetireFailed([id])
+      for (const entry of this.tasks) {
+        if (entry.taskId === id && entry.state === 'failed') entry.state = 'retried'
+      }
+      this.log('warn', `[wakatime] failed task ${id} was already retried or retired elsewhere; stale copy dropped`)
+      this.notifyPending()
+      return false
+    }
+    /* 失败任务离开失败列表(已重试): 登记任务 id 删除墓碑, 旧 profile 的失败快照不能把它插回 */
+    this.emitRetireFailed([task.id])
     this.admitEntry({ heartbeat: task.heartbeat, enqueuedAt: this.nextEnqueueAt(), attempts: 0 }, true)
     for (const entry of this.tasks) {
       if (entry.taskId === id && entry.state === 'failed') entry.state = 'retried'
@@ -768,7 +818,11 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
     this.failed = failedAll.slice(-FAILED_TASK_LIMIT)
     this.batches = batchesAll.slice(-REPORT_LOG_LIMIT)
     this.tasks = tasksAll.slice(-FAILED_TASK_LIMIT)
-    if (failedAll.length > this.failed.length) this.log('warn', `[wakatime] restored failed tasks over limit, dropped ${failedAll.length - this.failed.length}`)
+    if (failedAll.length > this.failed.length) {
+      const dropped = failedAll.slice(0, failedAll.length - this.failed.length)
+      this.emitRetireFailed(dropped.map((task) => task.id))
+      this.log('warn', `[wakatime] restored failed tasks over limit, dropped ${dropped.length}`)
+    }
     if (batchesAll.length > this.batches.length) this.log('warn', `[wakatime] restored batch reports over limit, dropped ${batchesAll.length - this.batches.length}`)
     if (tasksAll.length > this.tasks.length) this.log('warn', `[wakatime] restored task reports over limit, dropped ${tasksAll.length - this.tasks.length}`)
     this.compressIfNeeded()
@@ -870,10 +924,13 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
       enqueuedAt: entry.enqueuedAt,
       failedAt: Date.now(),
     }
+    /* 离开待发队列进入失败列表: 与成功送达一样登记旧键墓碑, 旧 profile 的队列快照不能把它复活后重发 */
+    this.emitRetire([entry])
     this.failed.push(task)
     if (this.failed.length > FAILED_TASK_LIMIT) {
       const dropped = this.failed.length - FAILED_TASK_LIMIT
-      this.failed.splice(0, dropped)
+      const evicted = this.failed.splice(0, dropped)
+      this.emitRetireFailed(evicted.map((item) => item.id))
       this.log('warn', `[wakatime] failed task list over limit, dropped ${dropped} oldest entries`)
     }
     this.appendTaskReport({ kind: 'task', count: 1, ok: false, state: 'failed', error, taskId: task.id, ...(meta ?? {}), ...detailOf([entry]) })
@@ -947,19 +1004,24 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
   }
 
   /* 单条 bulk 结果: 官方形态是 [响应体, 状态码]; 历史形态是带 error 或 status_code 的对象.
-     返回码缺失/条目形状不认识归为 bulk-shape; 明确 duplicate skip 的条目视为已送达; 5xx 标记结果未知 */
+     只有 2xx 视为送达; 0/负数/非整数/1xx 与形状不认识归为 bulk-shape; 3xx 未跟随重定向按结果未知延迟重试;
+     明确 duplicate skip 的条目视为已送达; 5xx 标记结果未知 */
   private bulkEntryFailure(entry: unknown): { status: number, detail: string, code?: string, kind?: 'bulk-shape' | 'unknown', uncertain?: boolean } | null {
     if (Array.isArray(entry)) {
       const body = entry[0]
       const status = typeof entry[1] === 'number' ? entry[1] : Number.NaN
-      if (!Number.isFinite(status)) {
-        return { status: 0, detail: `bulk response entry without a status code; summary: ${summarizeResponse(entry)}`, code: 'bulk_response_entry_shape', kind: 'bulk-shape' }
+      if (!Number.isFinite(status) || !Number.isInteger(status) || status < 100) {
+        return { status: 0, detail: `bulk response entry without a valid status code; summary: ${summarizeResponse(entry)}`, code: 'bulk_response_entry_shape', kind: 'bulk-shape' }
+      }
+      if (status < 200) {
+        return { status: 0, detail: `bulk response entry has a non-final status code ${status}; summary: ${summarizeResponse(entry)}`, code: 'bulk_response_entry_shape', kind: 'bulk-shape' }
       }
       if (skipOf(body) !== null) return null
-      if (status < 400) return null
+      if (status < 300) return null
       const detail = typeof body === 'object' && body !== null
         ? String((body as { error?: unknown }).error ?? (body as { message?: unknown }).message ?? JSON.stringify(body))
         : String(body)
+      if (status < 400) return { status, detail, kind: 'unknown', uncertain: true }
       if (status >= 500) return { status, detail, kind: 'unknown', uncertain: true }
       return { status, detail }
     }
@@ -968,14 +1030,25 @@ export class HeartbeatEngineImpl implements HeartbeatEngine {
     }
     const record = entry as { error?: unknown, status_code?: unknown, status?: unknown, skip?: unknown }
     if (skipOf(record) !== null) return null
-    const code = typeof record.status_code === 'number'
+    const rawCode = record.status_code !== undefined && record.status_code !== null
       ? record.status_code
-      : typeof record.status === 'number' ? record.status : null
+      : record.status !== undefined && record.status !== null ? record.status : null
+    let code: number | null = null
+    if (rawCode !== null) {
+      if (typeof rawCode !== 'number' || !Number.isFinite(rawCode) || !Number.isInteger(rawCode) || rawCode < 100) {
+        return { status: 0, detail: `bulk response entry without a valid status code; summary: ${summarizeResponse(entry)}`, code: 'bulk_response_entry_shape', kind: 'bulk-shape' }
+      }
+      code = rawCode
+      if (code < 200) {
+        return { status: 0, detail: `bulk response entry has a non-final status code ${code}; summary: ${summarizeResponse(entry)}`, code: 'bulk_response_entry_shape', kind: 'bulk-shape' }
+      }
+    }
     const failure = record.error
     const failed = failure !== undefined && failure !== null && failure !== false && failure !== ''
-    if (!failed && (code === null || code < 400)) return null
-    const status = code !== null && code >= 400 ? code : 400
     const detail = typeof failure === 'string' ? failure : JSON.stringify(failure ?? code)
+    if (code !== null && code >= 300 && code < 400) return { status: code, detail, kind: 'unknown', uncertain: true }
+    if (!failed && (code === null || code < 300)) return null
+    const status = code !== null && code >= 400 ? code : 400
     if (status >= 500) return { status, detail, kind: 'unknown', uncertain: true }
     return { status, detail }
   }

@@ -33,6 +33,8 @@ export interface WakatimeToolsOptions {
   transmission?: () => TransmissionStatus
   /* 数据侧是否只读运行(结构版本更高/读不出): 缺省时不输出该行 */
   dataReadOnly?: () => boolean
+  /* 数据侧只读是否因检测到待迁移的旧版数据(数据仍在磁盘, 应去 DSH Web 迁移): 缺省时按普通只读提示 */
+  legacyStatus?: () => boolean
 }
 
 /* 凭证被拒原因归类: 服务端英文原文只进日志, 工具面按类别给本地化文案,
@@ -201,9 +203,12 @@ export class WakatimeTools {
             lines.push(translate('status.rejected') + ': ' + describeRejection(transmission.rejected.message, transmission.rejected.kind))
           }
         }
-        /* 数据侧只读: 本进程不写盘, 战绩与待发送队列退出即丢, 工具面必须让 Agent 看到 */
+        /* 数据侧只读: 本进程不写盘, 战绩与待发送队列退出即丢, 工具面必须让 Agent 看到.
+           旧版数据待迁移是另一条原因: 数据仍在磁盘, 应引导去 DSH Web 迁移, 不能报成结构过高/读不出 */
         if (this.options.dataReadOnly?.() === true) {
-          lines.push(translate('status.dataReadOnlyTitle') + ': ' + translate('status.dataReadOnlyDetail'))
+          lines.push(this.options.legacyStatus?.() === true
+            ? translate('status.legacyDataTitle') + ': ' + translate('status.legacyDataDetail')
+            : translate('status.dataReadOnlyTitle') + ': ' + translate('status.dataReadOnlyDetail'))
         }
         return lines.join('\n')
       },
@@ -253,7 +258,8 @@ export class WakatimeTools {
       }
       return this.setCredential(slot, String(args.secret ?? ''))
     }
-    return translate('config.writeError') + ': ' + translate('config.unknownOp')
+    /* 未知操作没有尝试写入: 不能加"配置写入失败"前缀把排查引向磁盘权限 */
+    return translate('config.unknownOp')
   }
 
   /* get: 返回全部配置; 凭证只报打码值, 不回显明文 */

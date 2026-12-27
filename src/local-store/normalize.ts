@@ -20,6 +20,7 @@ export function emptyStore(): StoreFile {
     cloud: null,
     pending: { queue: [], failed: [], report: [] },
     retired: {},
+    failedRetired: {},
     eventWatermarks: {},
   }
 }
@@ -81,6 +82,7 @@ export function normalizeStore(value: unknown, onDrop?: (scope: string, count: n
     cloud: normalizeCloud(raw.cloud),
     pending: normalizePendingState(raw.pending, onDrop),
     retired: normalizeRetired(raw.retired),
+    failedRetired: normalizeRetired(raw.failedRetired),
     eventWatermarks: normalizeEventWatermarks(raw.eventWatermarks),
   }
 }

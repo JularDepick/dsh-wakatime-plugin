@@ -13,7 +13,7 @@
 
 import { EVENT_DEDUPE_SESSION_LIMIT, FAILED_TASK_LIMIT, PENDING_QUEUE_LIMIT, RETIRED_TOMBSTONE_TTL_MS, STORE_FILE_VERSION } from '../constants'
 import { compressPendingQueue, mergeSameIdentity, trimReportLog } from '../heartbeat/compress'
-import type { Heartbeat, PendingHeartbeatEntry } from '../heartbeat'
+import type { Heartbeat, PendingHeartbeatEntry, ReportEntry } from '../heartbeat'
 import type { StatsTotals } from '../stats'
 import { heartbeatMergeKeyOf } from '../heartbeat/identity'
 import type { StoreFile } from './types'
@@ -239,11 +239,22 @@ export function mergeStore(disk: StoreFile, memory: StoreFile, baseline: StoreFi
   const reportDrop = (count: number) => onDrop?.('report', count)
   /* 上报记录: 任务行与批次行各按自己的上限截断(任务行是重试入口, 不能被批次行挤掉),
      先按 id 合并再分类截断, 被丢弃的条数仍按原有口径通知出去 */
-  const reportMerged = mergeList(disk.pending.report, memory.pending.report, baseline.pending.report, (item) => item.id)
+  /* 任务行的 retried 状态单调胜出: 旧 profile 的 failed 快照不能把已重试状态回退 */
+  const mergeReportEntry = (left: ReportEntry, right: ReportEntry): ReportEntry => {
+    if (left.state === 'retried' && right.state !== 'retried') return { ...left }
+    if (right.state === 'retried' && left.state !== 'retried') return { ...right }
+    return { ...right }
+  }
+  const reportMerged = mergeList(disk.pending.report, memory.pending.report, baseline.pending.report, (item) => item.id, {
+    merge: mergeReportEntry,
+    mergeWithBaseline: (diskItem, memoryItem) => mergeReportEntry(diskItem, memoryItem),
+  })
   const report = trimReportLog(reportMerged)
   if (report.length < reportMerged.length) reportDrop(reportMerged.length - report.length)
   /* 墓碑(已送达/被窗口归并或压缩掉的旧键): 任何一侧的陈旧队列视图都不能把这些键再写回队列 */
   const retired = mergeRetired([disk.retired, memory.retired, baseline.retired])
+  /* 失败任务 id 墓碑: 已重试/已淘汰的失败任务不能被其它 profile 的陈旧失败列表插回 */
+  const failedRetired = mergeRetired([disk.failedRetired, memory.failedRetired, baseline.failedRetired])
   /* 墓碑只淘汰退役时刻及之前入队的旧副本; 同键同秒的新心跳(enqueuedAt 严格晚于退役时刻)必须保留 */
   const isRetired = (entry: PendingHeartbeatEntry): boolean => {
     const stamp = retired[heartbeatMergeKeyOf(entry)]
@@ -274,20 +285,34 @@ export function mergeStore(disk: StoreFile, memory: StoreFile, baseline: StoreFi
     const key = heartbeatMergeKeyOf(entry)
     retired[key] = Math.max(retired[key] ?? 0, compressedAt)
   }
+  /* 失败列表先按任务 id 墓碑过滤, 再按 id 合并; 超限截掉的旧任务同时登记墓碑,
+     否则旧进程残留的快照会把它们插回尾部并挤掉更新的失败行 */
+  const failedMerged = mergeList(
+    disk.pending.failed.filter((task) => failedRetired[task.id] === undefined),
+    memory.pending.failed.filter((task) => failedRetired[task.id] === undefined),
+    baseline.pending.failed,
+    (item) => item.id,
+  )
+  let failed = failedMerged
+  if (failedMerged.length > FAILED_TASK_LIMIT) {
+    const dropped = failedMerged.slice(0, failedMerged.length - FAILED_TASK_LIMIT)
+    failed = failedMerged.slice(-FAILED_TASK_LIMIT)
+    const droppedAt = Date.now()
+    for (const task of dropped) failedRetired[task.id] = Math.max(failedRetired[task.id] ?? 0, droppedAt)
+    failedDrop(dropped.length)
+  }
   return {
     version: STORE_FILE_VERSION,
     updatedAt: Math.max(disk.updatedAt, memory.updatedAt),
     stats: mergeStats(disk.stats, memory.stats, baseline.stats),
     cloud: mergeCloud(disk.cloud, memory.cloud, baseline.cloud),
     retired,
+    failedRetired,
     eventWatermarks: mergeEventWatermarks([disk.eventWatermarks, memory.eventWatermarks, baseline.eventWatermarks]),
     pending: {
       /* 与入队归并共用同一套键(身份 + 项目 + 分支): 用更宽的身份键会把跨项目/分支的同秒工具心跳并成一条 */
       queue,
-      failed: mergeList(disk.pending.failed, memory.pending.failed, baseline.pending.failed, (item) => item.id, {
-        limit: FAILED_TASK_LIMIT,
-        onDrop: failedDrop,
-      }),
+      failed,
       report,
     },
   }

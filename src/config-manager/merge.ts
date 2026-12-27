@@ -98,6 +98,13 @@ function laterThan(desiredStamp: number, diskStamp: number): boolean {
   return desiredStamp >= diskStamp
 }
 
+/* 某一侧缓存的账号资料是否对应当前胜出的读取槽凭证: 读取槽换了另一份或已清除时旧账号名不能跟着胜出 */
+function accountMatchesRead(side: StoredConfig, readCredential: StoredCredentialSlot | undefined): boolean {
+  const slot = side.readCredential
+  if (slot === undefined || readCredential === undefined) return slot === readCredential
+  return slot.secret === readCredential.secret && slot.updatedAt === readCredential.updatedAt
+}
+
 /* 合并磁盘配置与本次待写配置 */
 export function mergeConfig(disk: StoredConfig | null, desired: StoredConfig): StoredConfig {
   if (!disk) return desired
@@ -123,8 +130,13 @@ export function mergeConfig(disk: StoredConfig | null, desired: StoredConfig): S
   const settings = laterThan(desired.settingsUpdatedAt ?? 0, disk.settingsUpdatedAt ?? 0)
     ? { ...(disk.settings ?? {}), ...(desired.settings ?? {}) }
     : { ...(desired.settings ?? {}), ...(disk.settings ?? {}) }
-  const useDesiredAccount = laterThan(desired.accountUpdatedAt ?? 0, disk.accountUpdatedAt ?? 0)
-  const account = useDesiredAccount ? desired : disk
+  /* 账号缓存跟随胜出的读取槽凭证: 只有读取槽仍是同一份的一侧才有资格提供账号资料,
+     同一份下再按 accountUpdatedAt 取较新的一侧. 解析中的旧账号名不能覆盖新读取槽的账号 */
+  const desiredAccountValid = accountMatchesRead(desired, readCredential)
+  const diskAccountValid = accountMatchesRead(disk, readCredential)
+  const useDesiredAccount = desiredAccountValid
+    && (!diskAccountValid || laterThan(desired.accountUpdatedAt ?? 0, disk.accountUpdatedAt ?? 0))
+  const account = useDesiredAccount ? desired : diskAccountValid ? disk : undefined
   return {
     version: CONFIG_FILE_VERSION,
     settings,
@@ -133,10 +145,26 @@ export function mergeConfig(disk: StoredConfig | null, desired: StoredConfig): S
     writeCredentialUpdatedAt: writeStamp,
     readCredentialUpdatedAt: readStamp,
     settingsUpdatedAt: Math.max(disk.settingsUpdatedAt ?? 0, desired.settingsUpdatedAt ?? 0),
-    ...(account.userId === undefined ? {} : { userId: account.userId }),
-    ...(account.username === undefined ? {} : { username: account.username }),
+    ...(account?.userId === undefined ? {} : { userId: account.userId }),
+    ...(account?.username === undefined ? {} : { username: account.username }),
     ...(writeScope === undefined ? {} : { writeScope }),
     ...(sameAccount === undefined ? {} : { sameAccount }),
-    accountUpdatedAt: Math.max(disk.accountUpdatedAt ?? 0, desired.accountUpdatedAt ?? 0),
+    accountUpdatedAt: account?.accountUpdatedAt ?? 0,
+  }
+}
+
+/* 只按补丁更新 settings: 其余键保留调用方持锁传入的磁盘最新值;
+   disk 为 null(文件缺失/损坏归档后)时新建只含本次补丁的配置, 不从内存旧快照复活任何键或凭证 */
+export function mergeSettings(disk: StoredConfig | null, patch: Partial<StoredSettings>): StoredConfig {
+  const base: StoredConfig = disk ?? { version: CONFIG_FILE_VERSION, settings: {} }
+  const settings: StoredSettings = { ...base.settings }
+  for (const [key, value] of Object.entries(patch)) {
+    if (value !== undefined) (settings as Record<string, unknown>)[key] = value
+  }
+  return {
+    ...base,
+    version: CONFIG_FILE_VERSION,
+    settings,
+    settingsUpdatedAt: Math.max(Date.now(), (base.settingsUpdatedAt ?? 0) + 1),
   }
 }

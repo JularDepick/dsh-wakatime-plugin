@@ -68,6 +68,8 @@ export class CloudSync {
   private cache: SyncCacheEntry | undefined
   /* 最近一次失败的原因: 读取槽未配置 / 凭证被服务端拒绝 / 网络或上游失败 */
   private failure: SyncFailure | undefined
+  /* 凭证代次: reset 时递增, 旧代次请求的迟到结果不能写回缓存或失败态 */
+  private generation = 0
 
   constructor(
     private readonly http: HttpClient,
@@ -83,11 +85,13 @@ export class CloudSync {
 
   /* 丢弃进程内缓存(清除凭证后调用): 缓存条目持有产生它的凭证原文, 不应继续留在内存 */
   reset(): void {
+    this.generation += 1
     this.cache = undefined
   }
 
   /* 拉取云端 AI 聚合;缓存窗口内直接复用;任何失败(未配置/网络/解析)均返回 null */
   async sync(options: SyncOptions = {}): Promise<CloudSummary | null> {
+    const generation = this.generation
     let header: AuthHeader
     let secret: string
     try {
@@ -95,9 +99,10 @@ export class CloudSync {
       secret = (await this.auth.getReadSecret()) ?? ''
     } catch (error) {
       /* 读不到认证头有两种原因: 未配置(未认证)与凭证被拒(与上层同口径按用户可区分的文案呈现) */
-      this.failure = error instanceof NotAuthenticatedError ? 'unconfigured' : 'rejected'
+      if (generation === this.generation) this.failure = error instanceof NotAuthenticatedError ? 'unconfigured' : 'rejected'
       return null
     }
+    if (generation !== this.generation) return null
     if (!secret) {
       this.failure = 'unconfigured'
       return null
@@ -118,6 +123,8 @@ export class CloudSync {
            避免服务端持续 5xx 时把请求挂到数分钟 */
         { method: 'GET', auth: header, maxRetries: SYNC_MAX_RETRIES },
       )
+      /* 凭证在请求期间再次变更: 旧代次的结果不能写入缓存或覆盖新账号快照 */
+      if (generation !== this.generation) return null
       /* 只有"对象 + data 是数组"才算有效响应: 网关登录页或代理错误页可能返回 200 HTML,
          当成空数组会构造出全零成功快照并把已有云端聚合覆盖掉 */
       if (typeof data !== 'object' || data === null || !Array.isArray((data as SummariesResponse).data)) {
@@ -126,8 +133,12 @@ export class CloudSync {
         return null
       }
       const totals = (data as SummariesResponse).data ?? []
-      const sum = (pick: (grand: GrandTotal) => number | null | undefined): number =>
-        totals.reduce((acc, item) => acc + Math.max(0, pick(item?.grand_total ?? {}) ?? 0), 0)
+      /* 逐字段归一: 只有有限非负数才计入, 字符串/NaN/负值按 0 处理, 不让非数值污染整份快照 */
+      const sum = (pick: (grand: GrandTotal) => unknown): number =>
+        totals.reduce((acc, item) => {
+          const value = pick(item?.grand_total ?? {})
+          return acc + (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0)
+        }, 0)
       const summary: CloudSummary = {
         syncedAt: Date.now(),
         inputTokens: sum((g) => g.ai_input_tokens),
@@ -142,6 +153,7 @@ export class CloudSync {
       return summary
     } catch (error) {
       /* 网络/云端异常:保留既有缓存供窗口内继续展示,本次返回失败;原因写进宿主日志 */
+      if (generation !== this.generation) return null
       warnThrottled(this.logger, 'sync-failed', '[wakatime] cloud summaries request failed: ' + String(error))
       this.failure = error instanceof WakaTimeError && (error.status === 401 || error.status === 403) ? 'rejected' : 'failed'
       return null

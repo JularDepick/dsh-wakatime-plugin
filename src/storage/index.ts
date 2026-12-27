@@ -4,25 +4,25 @@
  *
  * 同一 OS 用户下的多个 dsh profile(desktop / web 等)共享同一份插件数据目录,
  * 各进程独立运行、各自防抖落盘, 因此写文件必须满足三点:
- * 1. 互斥: 以 O_EXCL 创建锁文件(内含 pid 与时间戳), 超过 TTL 视为陈旧锁并清除;
+ * 1. 互斥: 以锁目录承载持有者条目, 只让字典序最早的未过期条目进入临界区;
  * 2. 原子: 先写同目录临时文件再 rename, 避免读到写了一半的内容;
  * 3. 合并前重读: 调用方持锁期间重新读盘, 以磁盘为基底叠加本进程增量.
  */
 
 import { randomUUID } from 'node:crypto'
-import { readdir, stat, unlink } from 'node:fs/promises'
+import { mkdir, readdir, stat, unlink, utimes } from 'node:fs/promises'
 import { open, readFile, rename, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { STALE_TEMP_MAX_AGE_MS } from '../constants'
 
 export interface LockOptions {
-  /* 锁文件最长存活时长, 超过视为陈旧锁 */
+  /* 锁持有者条目最长存活时长, 超过视为陈旧 */
   ttlMs: number
   /* 抢锁重试次数 */
   retries: number
   /* 退避基数(按尝试次数线性递增) */
   backoffMs: number
-  /* 持锁期间的续期间隔(刷新锁文件时间戳,避免长事务被判为陈旧锁) */
+  /* 持锁期间的续期间隔(刷新自己条目的时间戳,避免长事务被判为陈旧) */
   renewMs: number
 }
 
@@ -34,73 +34,117 @@ function sleep(ms: number): Promise<void> {
   })
 }
 
-/* 锁文件存活时长;不存在时返回 null */
-async function lockAge(lockPath: string): Promise<number | null> {
-  try {
-    const info = await stat(lockPath)
-    return Date.now() - info.mtimeMs
-  } catch {
-    return null
+/* 持有者条目名: 16 位毫秒时间戳定序(同毫秒再按 pid 与随机令牌定序), 后创建者的条目名总是更大 */
+function ownerEntryName(now: number): string {
+  return `${String(now).padStart(16, '0')}-${process.pid}-${randomUUID()}`
+}
+
+/* 扫描锁目录: 未过期条目按名字排序(最早的持有者在前), 过期条目单列 */
+async function scanLockOwners(lockDir: string, now: number, ttlMs: number): Promise<{ live: string[], stale: string[] }> {
+  const live: string[] = []
+  const stale: string[] = []
+  let names: string[]
+  try { names = await readdir(lockDir) } catch { return { live, stale } }
+  for (const name of names) {
+    try {
+      const info = await stat(join(lockDir, name))
+      if (!info.isFile()) continue
+      if (now - info.mtimeMs > ttlMs) stale.push(name)
+      else live.push(name)
+    } catch {
+      /* 条目刚被释放: 跳过 */
+    }
+  }
+  live.sort()
+  return { live, stale }
+}
+
+/* 清理早已过期的其它持有者条目(只清超过两倍 TTL 的, 避免误删刚到期的条目) */
+async function cleanupStaleOwners(lockDir: string, ttlMs: number, ownName: string): Promise<void> {
+  const now = Date.now()
+  let names: string[]
+  try { names = await readdir(lockDir) } catch { return }
+  for (const name of names) {
+    if (name === ownName) continue
+    const path = join(lockDir, name)
+    try {
+      const info = await stat(path)
+      if (info.isFile() && now - info.mtimeMs > ttlMs * 2) await unlink(path)
+    } catch { /* 已被别的进程清理 */ }
   }
 }
 
-/* 持锁执行:抢不到锁时按退避重试, 清理陈旧锁.
-   锁文件内容是 "<pid> <时间戳> <随机令牌>": 续期与释放前都要确认内容仍是自己的令牌,
-   否则进程被长时间阻塞(事件循环卡住超过 TTL)时会把别人刚建的锁当成自己的续期或删除,
-   造成两个进程同时持锁、增量合并的互斥前提失效 */
+/* 取得锁前的短暂复核等待: 保持引用, 不能被 unref 定时器跳过 */
+function settle(ms: number): Promise<void> {
+  return new Promise((resolve) => { setTimeout(resolve, ms) })
+}
+
+/* 持锁执行: 锁是目录 lockPath, 每个竞争者只创建/续期/删除自己的唯一持有者条目.
+   互斥: 目录中未过期条目里名字最早者才是持有者; 条目名以毫秒时间戳开头, 后创建者不会排在前面,
+   同毫秒竞争者靠取得前的短暂复核看到彼此, 只有一个能进入临界区.
+   续期只 utimes 自己的条目, 释放只 unlink 自己的条目: 不存在"读到旧内容后覆盖别人新锁"的窗口.
+   过期条目(持有者崩溃或长时间卡顿)只被忽略, 不影响新持有者; 取得后顺带清理早已过期的残留 */
 export async function withFileLock<T>(lockPath: string, options: LockOptions, run: () => Promise<T>): Promise<T> {
   for (let attempt = 0; attempt <= options.retries; attempt++) {
-    let handle
-    try {
-      handle = await open(lockPath, 'wx')
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      const age = await lockAge(lockPath)
-      /* 陈旧锁:持有进程可能已异常退出, 清除后立刻重试.
-         stat 与 unlink 之间别的进程可能已清掉旧锁并建了新锁, 因此先把锁改名"认领"下来(rename 原子),
-         再核对认领到的内容是否就是判陈旧时读到的那一把; 内容不符说明抢到的是别人刚建的新锁, 原样放回 */
-      if (age !== null && age > options.ttlMs) {
-        const content = await readFile(lockPath, 'utf-8').catch(() => null)
-        if (content !== null) {
-          const claimPath = `${lockPath}.stale.${process.pid}.${randomUUID().slice(0, 8)}`
-          const claimed = await rename(lockPath, claimPath).then(() => true, () => false)
-          if (claimed) {
-            const claimedContent = await readFile(claimPath, 'utf-8').catch(() => null)
-            if (claimedContent === content) {
-              await unlink(claimPath).catch(() => {})
-            } else {
-              const restored = await rename(claimPath, lockPath).then(() => true, () => false)
-              /* 放不回去说明原路径已被新锁占住, 认领到的这份是过期副本, 直接删掉 */
-              if (!restored) await unlink(claimPath).catch(() => {})
-            }
-          }
-        }
-        continue
-      }
-      if (attempt === options.retries) throw new Error('storage lock timeout')
+    const existing = await stat(lockPath).catch(() => null)
+    /* 兼容旧版遗留的锁文件(普通文件而非目录): 过期的直接清掉, 未过期的等待其自然过期 */
+    if (existing !== null && !existing.isDirectory()) {
+      if (Date.now() - existing.mtimeMs > options.ttlMs) await unlink(lockPath).catch(() => {})
+      if (attempt === options.retries) break
       await sleep(options.backoffMs * (attempt + 1))
       continue
     }
-    const token = `${process.pid} ${Date.now()} ${randomUUID()}`
+    /* 目录已存在时 mkdir recursive 直接成功; 若路径刚被建成旧版文件则这里失败, 交给下一次尝试重新判定 */
     try {
-      await handle.writeFile(token)
+      await mkdir(lockPath, { recursive: true, mode: 0o700 })
     } catch (error) {
-      /* 令牌没写成就不能留下空锁文件: 它会变成毒锁, 同目录所有写入都要等到 TTL 过期才能进 */
-      await handle.close().catch(() => {})
-      await unlink(lockPath).catch(() => {})
-      throw error
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
     }
-    await handle.close().catch(() => {})
-    /* 持锁期间定时续期:只写一次时间戳时,长事务会被其它进程当成陈旧锁清掉,
-       两个进程同时持锁会让增量合并的互斥前提失效; 续期前先确认锁仍是自己的 */
+    const createdAt = Date.now()
+    const name = ownerEntryName(createdAt)
+    const entryPath = join(lockPath, name)
+    const token = `${process.pid} ${createdAt} ${randomUUID()}`
+    try {
+      await writeFile(entryPath, token, { flag: 'wx', mode: 0o600 })
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'EEXIST' && code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+      if (attempt === options.retries) break
+      await sleep(options.backoffMs * (attempt + 1))
+      continue
+    }
+    let acquired = false
+    try {
+      const scan = await scanLockOwners(lockPath, Date.now(), options.ttlMs)
+      if (scan.live[0] === name) {
+        /* 若仍与创建处于同一毫秒, 等过这一毫秒再复核: 同毫秒竞争者可能稍后才可见;
+           已过该毫秒则后创建者的条目名一定更大, 无需再等 */
+        for (let tick = 0; tick < 10 && Date.now() <= createdAt; tick += 1) await settle(1)
+        const confirmed = await scanLockOwners(lockPath, Date.now(), options.ttlMs)
+        if (confirmed.live[0] === name) acquired = true
+      }
+    } finally {
+      if (!acquired) await unlink(entryPath).catch(() => {})
+    }
+    if (!acquired) {
+      if (attempt === options.retries) break
+      await sleep(options.backoffMs * (attempt + 1))
+      continue
+    }
+    await cleanupStaleOwners(lockPath, options.ttlMs, name)
+    /* 持锁期间定时续期: 只刷新自己条目的 mtime; 条目被清理(例如本进程卡顿超过 TTL)时停止续期,
+       其它进程可凭过期判定接管 */
     let released = false
     let renewal: Promise<void> = Promise.resolve()
     const renew = setInterval(() => {
       renewal = renewal.then(async () => {
         if (released) return
-        const current = await readFile(lockPath, 'utf-8').catch(() => null)
-        if (current !== token) return
-        await writeFile(lockPath, token)
+        try {
+          const now = new Date()
+          await utimes(entryPath, now, now)
+        } catch {
+          clearInterval(renew)
+        }
       }).catch(() => {})
     }, options.renewMs)
     renew.unref?.()
@@ -108,11 +152,10 @@ export async function withFileLock<T>(lockPath: string, options: LockOptions, ru
       return await run()
     } finally {
       clearInterval(renew)
-      /* 等在途的那次续期落定再释放: 否则它可能落在 unlink 之后, 把旧令牌的锁重新写出来 */
       released = true
       await renewal.catch(() => {})
-      const current = await readFile(lockPath, 'utf-8').catch(() => null)
-      if (current === token) await unlink(lockPath).catch(() => {})
+      /* 只删除自己的唯一条目: 不会误删已被其它持有者接管的锁 */
+      await unlink(entryPath).catch(() => {})
     }
   }
   throw new Error('storage lock timeout')
@@ -185,6 +228,16 @@ export async function fileMtime(path: string): Promise<number | null> {
   try {
     const info = await stat(path)
     return info.mtimeMs
+  } catch {
+    return null
+  }
+}
+
+/* 文件字节数;不存在或失败返回 null(辅助检测 mtime 未推进的外部替换) */
+export async function fileSize(path: string): Promise<number | null> {
+  try {
+    const info = await stat(path)
+    return info.size
   } catch {
     return null
   }

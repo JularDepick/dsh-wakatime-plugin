@@ -68,6 +68,19 @@ export { CloudSync } from './sync'
 export { WakatimeTools } from './tools'
 export { translate, setLanguage, getLanguage } from './translation'
 
+/* 并发单飞: 同一时刻的重复调用共享同一次执行与结果, 完成后释放(失败可重试); 供迁移与回灌整体去重 */
+export function singleFlight<T>(task: () => Promise<T>): () => Promise<T> {
+  let inFlight: Promise<T> | undefined
+  return () => {
+    if (inFlight !== undefined) return inFlight
+    const run = task()
+    inFlight = run
+    const clear = (): void => { if (inFlight === run) inFlight = undefined }
+    void run.then(clear, clear)
+    return run
+  }
+}
+
 /* 读取共享队列视图: 先按 mtime 并入其它进程落盘, 再给出合并视图与本进程增量.
    未来版本/待迁移旧数据/不可读时磁盘队列不可信, 返回 null 阻止其经共享视图进入引擎重推;
    本进程新产生的心跳仍留在自己的内存队列中正常上报 */
@@ -115,12 +128,21 @@ export function apply(ctx: Context, config: ConfigType) {
     onPendingChange: (state) => { store.setPending(state) },
     /* 条目送达/被窗口归并/被压缩掉后登记墓碑, 防止其它进程陈旧视图把已出队键写回 */
     onRetire: (entries) => { store.markRetired(entries) },
+    /* 失败任务被重试/淘汰后登记任务 id 墓碑, 陈旧失败快照不能把它插回 */
+    onRetireFailed: (ids) => { store.markFailedRetired(ids) },
+    /* 其它进程已重试/淘汰的任务不再从本进程陈旧失败行重复入队 */
+    isFailedTaskRetired: (id) => store.isFailedTaskRetired(id),
+    /* 自动上报关闭后本轮结束即交还租约, 避免停用 owner 持续续期阻塞其它 profile */
+    autoReportingEnabled: () => {
+      const current = runtimeConfig.get()
+      return current.enabled && current.reportEnabled
+    },
     /* 吸收共享合并视图时同步对齐内存与基线, 防止磁盘已含计数被再次当作本进程增量叠加 */
     onSharedAdopted: (state) => { store.adoptSharedPending(state) },
     shared: {
       pull: () => readSharedQueueView(store),
       acquire: () => lease.acquire(),
-      release: () => lease.close(),
+      release: () => lease.release(),
     },
   })
   const stats = new StatsTracker({ onChange: (totals) => { store.setStats(totals) } })
@@ -139,6 +161,7 @@ export function apply(ctx: Context, config: ConfigType) {
     refresh: () => store.reloadIfChanged(),
     transmission: () => heartbeat.transmissionStatus(),
     dataReadOnly: () => store.isWriteBlocked(),
+    legacyStatus: () => store.legacyStatus() !== null,
   })
 
   /* 启动载入完成信号: 载入完成前不推送, 避免与初始载入互相覆盖丢数 */
@@ -146,15 +169,18 @@ export function apply(ctx: Context, config: ConfigType) {
   const storeReady = new Promise<void>((resolve) => { markStoreReady = resolve })
 
   /* 凭证变更: 云端快照属于账号, 换凭证后作废并自动重新同步; 本地数据保留 */
+  /* 凭证变更代次: 快速连续换/清凭证时只允许最新代次的同步结果写回云端快照 */
+  let credentialEpoch = 0
   const handleCredentialChange = async (): Promise<void> => {
     await storeReady
+    const epoch = ++credentialEpoch
     /* 凭证换过就把"被服务端拒绝"的运行态清掉: 否则队列为空时修好凭证后横幅会一直挂着 */
     heartbeat.resetTransmissionState()
     /* 进程内同步缓存持有旧凭证原文, 换/清凭证后一并丢弃 */
     cloudSync.reset()
     store.setCloud(null)
     const data = await cloudSync.sync({ force: true })
-    if (data !== null) {
+    if (data !== null && epoch === credentialEpoch) {
       store.setCloud(data)
       store.save()
     }
@@ -203,6 +229,8 @@ export function apply(ctx: Context, config: ConfigType) {
      disposed 挡住卸载窗口内到达的配置写入: 否则会在清理之后新建一个永不清理的定时器 */
   let reportTimer: ReturnType<typeof setInterval> | undefined
   let disposed = false
+  /* 自动上报开启态: 由开到关时释放已持有的发送租约(仅 release, 重新开启后仍可再竞争) */
+  let reportingActive = runtimeConfig.get().enabled && runtimeConfig.get().reportEnabled
   const scheduleReport = (): void => {
     if (disposed) return
     if (reportTimer !== undefined) clearInterval(reportTimer)
@@ -225,6 +253,13 @@ export function apply(ctx: Context, config: ConfigType) {
       includePrompts: next.includePrompts,
     })
     setLanguage(next.locale || DEFAULT_LANGUAGE)
+    const nextReportingActive = next.enabled && next.reportEnabled
+    if (reportingActive && !nextReportingActive) {
+      void lease.release().catch((error: unknown) => {
+        logger?.warn?.(`[wakatime] failed to release delivery lease: ${String(error)}`)
+      })
+    }
+    reportingActive = nextReportingActive
     scheduleReport()
   }))
 
@@ -276,7 +311,9 @@ export function apply(ctx: Context, config: ConfigType) {
   /* Web UI 路由(小后端; web profile 提供 webserver 服务时挂载) */
   /* 迁移旧版数据: 写盘由 LocalStore 完成, 这里把旧战绩与旧待发队列回灌运行时,
      本进程启动后采集的实时数据保持不变(两者相加才是合并后的总量) */
-  const migrateLegacy = async (): Promise<boolean> => {
+  /* 迁移与回灌整体单飞: 两个标签页/两个 profile 同时确认时只执行一次 restorePending,
+     第二个并发调用等待同一个结果并返回成功, 旧待发队列的计数不会翻倍 */
+  const migrateLegacy = singleFlight(async (): Promise<boolean> => {
     const legacy = await store.migrateLegacy()
     if (legacy === null) return false
     stats.seed(legacy.stats)
@@ -285,7 +322,7 @@ export function apply(ctx: Context, config: ConfigType) {
     store.setPending(heartbeat.pendingState())
     store.save()
     return true
-  }
+  })
 
   attachWebUi(ctx, { runtimeConfig, configManager, auth, heartbeat, sync: cloudSync, store, migrate: migrateLegacy, logger: pluginLogger })
 

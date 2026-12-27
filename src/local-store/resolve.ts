@@ -9,6 +9,7 @@
 
 import type { SessionStats, StatsTotals } from '../stats'
 import type { CloudSummary } from '../sync'
+import { normalizeCloud } from './normalize'
 import type { StoreFile } from './types'
 
 /* 本地与云端逐项取最大 */
@@ -29,9 +30,11 @@ export interface StatsView {
 
 /* 解析战绩视图 */
 export function resolveStatsView(file: StoreFile): StatsView {
-  const totals = mergeWithCloud(file.stats, file.cloud)
+  /* 出口再归一一次: 即使快照被外部直接写入非数值, 也不让 NaN 污染聚合视图 */
+  const cloud = file.cloud === null || file.cloud === undefined ? null : normalizeCloud(file.cloud)
+  const totals = mergeWithCloud(file.stats, cloud)
   return {
     aggregate: { sessionId: 'local', lastPromptLength: 0, ...totals },
-    cloud: file.cloud,
+    cloud,
   }
 }

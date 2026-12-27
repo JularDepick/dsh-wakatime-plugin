@@ -17,9 +17,9 @@ import { join } from 'node:path'
 import { CONFIG_DIR_NAME, CONFIG_FILE_NAME, CONFIG_FILE_VERSION, CONFIG_LOCK_FILE_NAME, ENV_CONFIG_DIR, ENV_DSH_HOME, STORAGE_LOCK_BACKOFF_MS, STORAGE_LOCK_RENEW_MS, STORAGE_LOCK_RETRIES, STORAGE_LOCK_TTL_MS } from '../constants'
 import { ConfigReadOnlyError } from '../errors'
 import { migrateStoredConfig } from '../migrate'
-import { archiveFileWithPath, cleanupStaleTempFiles, fileMtime, readJsonFileState, withFileLock, writeFileAtomic } from '../storage'
-import { mergeConfig, normalizeStoredConfig } from './merge'
-import type { ConfigManager, StoredConfig } from './types'
+import { archiveFileWithPath, cleanupStaleTempFiles, fileMtime, fileSize, readJsonFileState, withFileLock, writeFileAtomic } from '../storage'
+import { mergeConfig, mergeSettings, normalizeStoredConfig } from './merge'
+import type { ConfigManager, ConfigRefreshResult, StoredConfig, StoredSettings } from './types'
 
 /* 锁参数:同一目录下的多进程共用同一套等待策略 */
 const LOCK_OPTIONS = { ttlMs: STORAGE_LOCK_TTL_MS, retries: STORAGE_LOCK_RETRIES, backoffMs: STORAGE_LOCK_BACKOFF_MS, renewMs: STORAGE_LOCK_RENEW_MS }
@@ -69,6 +69,7 @@ export class ConfigManagerImpl implements ConfigManager {
   /* 上次读到的文件内容与其 mtime:作为合并基线并用于检测外部改动 */
   private lastKnown: StoredConfig | null = null
   private mtime: number | null = null
+  private lastKnownSize: number | null = null
   /* 写入失败告警出口(可选):不注入时静默,注入后由宿主日志可见 */
   private onError?: (message: string) => void
   /* 只读运行标记: 磁盘结构版本高于本插件支持版本时置位, 期间禁止写盘且不归档 */
@@ -93,9 +94,11 @@ export class ConfigManagerImpl implements ConfigManager {
     const file = await readJsonFileState(path)
     if (isFutureConfigVersion(file.value)) {
       this.readOnly = true
+      this.unreadable = false
       this.onError?.('[wakatime] config file structure version is newer than this plugin supports, running read-only')
       this.lastKnown = null
       this.mtime = await fileMtime(path)
+      this.lastKnownSize = await fileSize(path)
       return null
     }
     if (file.state === 'unreadable') {
@@ -119,15 +122,28 @@ export class ConfigManagerImpl implements ConfigManager {
     }
     this.lastKnown = current
     this.mtime = await fileMtime(path)
+    this.lastKnownSize = await fileSize(path)
     return current
   }
 
   save(config: StoredConfig): Promise<StoredConfig> {
+    return this.enqueueWrite((disk) => mergeConfig(disk ?? this.lastKnown, config))
+  }
+
+  /* 按补丁合并写入 settings: 只覆盖补丁里给出的键, 其余键取持锁后重读的磁盘最新值.
+     RuntimeConfig 并发更新不同键时各带各的补丁, 不会把旧快照里的其它键当成本次值写回 */
+  updateSettings(patch: Partial<StoredSettings>): Promise<StoredConfig> {
+    return this.enqueueWrite((disk) => mergeSettings(disk, patch))
+  }
+
+  /* 串行执行一次写盘: 持锁重读/迁移/原子写/收紧权限的公共部分.
+     apply 拿到锁内归一化后的磁盘配置(文件缺失或损坏归档后为 null), 返回最终要落盘的内容 */
+  private enqueueWrite(apply: (disk: StoredConfig | null) => StoredConfig): Promise<StoredConfig> {
     const task = this.writeQueue.then(async () => {
       const dir = resolveConfigDir()
       const path = configPath()
       await mkdir(dir, { recursive: true, mode: 0o700 })
-      const merged = await withFileLock(join(dir, CONFIG_LOCK_FILE_NAME), LOCK_OPTIONS, async () => {
+      const written = await withFileLock(join(dir, CONFIG_LOCK_FILE_NAME), LOCK_OPTIONS, async () => {
         /* 持锁后重读:其它进程可能刚写入过凭证或改过设置;
            旧结构或损坏文件在锁内归档(重命名)后再按迁移结果合并 */
         const file = await readJsonFileState(path)
@@ -159,7 +175,7 @@ export class ConfigManagerImpl implements ConfigManager {
             disk = null
           }
         }
-        const result = mergeConfig(disk ?? this.lastKnown, config)
+        const result = apply(disk)
         try {
           await writeFileAtomic(path, JSON.stringify(result, null, 2))
         } catch (error) {
@@ -170,10 +186,11 @@ export class ConfigManagerImpl implements ConfigManager {
         }
         this.lastKnown = result
         this.mtime = await fileMtime(path)
+        this.lastKnownSize = await fileSize(path)
         return result
       })
       await hardenPathPermissions(dir, path)
-      return merged
+      return written
     })
     this.writeQueue = task.catch(() => {})
     /* 写失败必须让调用方知道: 先记一条告警再抛给上层, 由凭证保存/配置写入回失败;
@@ -184,21 +201,30 @@ export class ConfigManagerImpl implements ConfigManager {
     })
   }
 
-  async refresh(): Promise<StoredConfig | null> {
+  /* 按 mtime 检测外部改动并返回可区分的状态: changed=false 表示磁盘未变(沿用调用方缓存);
+     changed=true 时 config 为当前可用配置, null 表示磁盘已无可用配置(缺失/不可读/损坏/未来结构).
+     AuthManager 依赖该区分在只读或删除后清空缓存, 并在文件恢复后重新载入 */
+  async refreshState(force = false): Promise<ConfigRefreshResult> {
     const path = configPath()
     const mtime = await fileMtime(path)
     if (mtime === null) {
-      /* 文件被删除(例如用户重装或手工清理): 只读标记与基线一并复位, 允许重新写盘 */
-      if (this.readOnly) this.readOnly = false
+      const changed = this.mtime !== null || this.lastKnown !== null || this.unreadable
+      /* 文件被删除(例如用户重装或手工清理): 只读与不可读标记、基线一并复位, 允许重新写盘 */
+      this.readOnly = false
+      this.unreadable = false
       this.mtime = null
       this.lastKnown = null
-      return null
+      this.lastKnownSize = null
+      return { changed, config: null }
     }
-    if (mtime === this.mtime) return null
+    /* mtime 相同但文件大小不同也视为外部替换; 若同大小同 mtime 的内容替换, 仍以强制重读路径兜底 */
+    const size = await fileSize(path)
+    if (!force && mtime === this.mtime && size === this.lastKnownSize) return { changed: false, config: null }
     const file = await readJsonFileState(path)
     if (file.state === 'unreadable') {
       this.unreadable = true
-      return null
+      this.lastKnown = null
+      return { changed: true, config: null }
     }
     this.unreadable = false
     if (isFutureConfigVersion(file.value)) {
@@ -209,21 +235,30 @@ export class ConfigManagerImpl implements ConfigManager {
          让认证面按"未配置"处理, 心跳留在队列而不是按旧凭证推进别的账号 */
       this.lastKnown = null
       this.mtime = mtime
-      return null
+      this.lastKnownSize = size
+      return { changed: true, config: null }
     }
+    /* 可读且不是未来结构: 解除只读标记, 否则未来文件换成损坏/旧结构后会一直误报只读 */
+    this.readOnly = false
     const disk = normalizeStoredConfig(file.value) ?? migrateStoredConfig(file.value)
-    /* 外部把配置换回可识别的结构后恢复写入能力, 避免只读标记粘住到重启 */
-    if (disk !== null) this.readOnly = false
     this.mtime = mtime
+    this.lastKnownSize = size
     if (!disk) {
       /* 损坏或结构未知: 读路径只按无配置处理, 不在这里归档改名 ——
          状态查询等纯读操作不应该移动用户的文件, 归档留给写入路径(那里持锁且失败可回滚) */
-      return null
+      this.lastKnown = null
+      return { changed: true, config: null }
     }
     /* 按变更时刻合并:外部新增的凭证与本次内存变化都要保留 */
     const merged = this.lastKnown === null ? disk : mergeConfig(disk, this.lastKnown)
     this.lastKnown = merged
-    return merged
+    this.lastKnownSize = size
+    return { changed: true, config: merged }
+  }
+
+  async refresh(): Promise<StoredConfig | null> {
+    const result = await this.refreshState()
+    return result.changed ? result.config : null
   }
 }
 
@@ -239,4 +274,4 @@ export async function hardenPathPermissions(dir: string, path: string): Promise<
   }
 }
 
-export type { ConfigManager, StoredConfig, StoredCredentialSlot, StoredSameAccount, StoredSettings } from './types'
+export type { ConfigManager, ConfigRefreshResult, StoredConfig, StoredCredentialSlot, StoredSameAccount, StoredSettings } from './types'

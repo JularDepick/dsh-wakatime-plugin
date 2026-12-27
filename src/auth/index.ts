@@ -91,11 +91,22 @@ function rejectCode(reason: CredentialRejectReason): CredentialErrorCode {
   return reason === 'unknown' ? 'unknown_format' : reason
 }
 
+/* 两份配置里的读取槽凭证是否仍是同一份(secret 与写入时刻都相同) */
+function sameReadCredential(a: StoredConfig | null, b: StoredConfig | null): boolean {
+  const left = a?.readCredential
+  const right = b?.readCredential
+  if (left === undefined || right === undefined) return left === right
+  return left.secret === right.secret && left.updatedAt === right.updatedAt
+    && (a?.readCredentialUpdatedAt ?? 0) === (b?.readCredentialUpdatedAt ?? 0)
+}
+
 export class AuthManagerImpl implements AuthManager {
   /* 配置内存缓存(含凭证);任何写入后同步更新 */
   private stored: StoredConfig | null = null
   /* 账号名解析失败时刻:窗口内不再外呼资料接口 */
   private profileFailureAt = 0
+  /* 环境变量读取槽解析出的账号名(内存缓存, 不落盘; 令牌变化时按 secret 失效) */
+  private envProfile: { secret: string; username: string } | undefined
   /* 已告警过的环境变量槽位(避免每轮状态查询都重复告警) */
   private readonly envWarned = new Set<CredentialSlot>()
   /* 官方配置文件里的 API Key 形态告警只记一次 */
@@ -174,16 +185,14 @@ export class AuthManagerImpl implements AuthManager {
     if (this.envSecret(slot) !== null) throw new CredentialInputError('env_locked')
     /* 只读运行态直接拒绝: 否则会先做一次写入探测(单次最长 30 秒)才在落盘阶段失败,
        用户白等一个往返; 与清除凭证的前置闸门同口径.
-       拒绝前先复查磁盘: 只读可能只是本进程的过期判断, 磁盘已回到可识别结构时
-       refresh 会复位标记, 否则这条前置闸门会切断进程内唯一的自愈路径 */
-    if (this.configManager.isReadOnly()) {
-      await this.configManager.refresh()
-      if (this.configManager.isReadOnly()) throw new ConfigReadOnlyError()
-    }
+       config() 每次都会按 mtime 刷新磁盘状态: 只读可能只是本进程的过期判断,
+       磁盘已回到可识别结构时会在这里复位, 不会切断进程内的自愈路径 */
+    const current = await this.config()
+    if (this.configManager.isReadOnly()) throw new ConfigReadOnlyError()
     const detection = detectSlotCredential(input, slot)
     if (!detection.ok) throw new CredentialInputError(rejectCode(detection.reason))
     const secret = input.trim()
-    const stored = (await this.config()) ?? emptyConfig()
+    const stored = current ?? emptyConfig()
 
     /* 逐槽验证: 读取槽有读取面可校验身份, 写入槽只能靠一次空载荷写入探测 */
     let profile: UserProfile = {}
@@ -196,11 +205,13 @@ export class AuthManagerImpl implements AuthManager {
       try {
         profile = await this.validateReadSecret(secret)
       } catch (error) {
-        /* 读取槽被服务端拒绝与写入槽同等对待: 给稳定错误码, 不让它落成小后端的 500 */
-        if (error instanceof WakaTimeError && (error.status === 401 || error.status === 403)) {
-          throw new CredentialInputError('read_scope')
+        /* 读取槽与写入槽同等对待: 401/403 是凭证被拒, 其余上游异常(含 429 限流、
+           其它 4xx 与 200 非 JSON 响应)统一归为验证失败可重试, 不让 WakaTimeError 逃到
+           Web 500 persist_failed 或工具"未预期错误" */
+        if (error instanceof WakaTimeError) {
+          if (error.status === 401 || error.status === 403) throw new CredentialInputError('read_scope')
+          throw new CredentialInputError('network')
         }
-        if (error instanceof WakaTimeError && (error.status === 0 || error.status >= 500)) throw new CredentialInputError('network')
         throw error
       }
     }
@@ -311,17 +322,11 @@ export class AuthManagerImpl implements AuthManager {
     const locked = targets.filter((target) => this.envSecret(target) !== null)
     if (locked.length === targets.length) throw new CredentialInputError('env_locked')
     /* 只读态同样拦下清除: 凭证与配置两条写路由都回 409, 清除不能悄悄回 200
-       让脚本调用方以为已经清掉了(实际磁盘一点没动). 与保存路径一致, 先复查磁盘
-       让磁盘已恢复的进程有机会复位只读标记 */
-    if (this.configManager.isReadOnly()) {
-      await this.configManager.refresh()
-      if (this.configManager.isReadOnly()) throw new ConfigReadOnlyError()
-    }
+       让脚本调用方以为已经清掉了(实际磁盘一点没动). config() 会按 mtime 刷新磁盘状态,
+       只读判断过期或磁盘已恢复时在这里自愈, 不能拿旧缓存当成"无凭证可清" */
     const stored = await this.config()
+    if (this.configManager.isReadOnly()) throw new ConfigReadOnlyError()
     if (!stored) {
-      /* 读不到配置不等于"没有凭证": 文件可能刚变成未来版本(只读), 这时回 200 等于谎报已清除.
-         复查只读标记, 与保存/配置写入路由保持同样的 409 语义 */
-      if (this.configManager.isReadOnly()) throw new ConfigReadOnlyError()
       /* 配置存在但读不出(权限/占用): 磁盘凭证还在, 不能回 200, 交给上层按落盘失败处理 */
       if (this.configManager.isUnreadable()) throw new Error('config file is not readable')
       return locked
@@ -359,9 +364,11 @@ export class AuthManagerImpl implements AuthManager {
   }
 
   async getStatus(options: { resolveAccount?: boolean } = {}): Promise<AuthStatus> {
-    const stored = await this.config()
+    /* 每次先按 mtime 同步磁盘: 只读/删除/恢复都要立即反映在状态面 */
+    await this.config()
     const writeResolved = await this.resolveSlot('write')
     const readResolved = await this.resolveSlot('read')
+    const stored = this.stored
     const write = this.slotStatus('write', stored, writeResolved)
     const read = this.slotStatus('read', stored, readResolved)
     const configured = writeResolved.secret !== null && readResolved.secret !== null
@@ -377,10 +384,14 @@ export class AuthManagerImpl implements AuthManager {
       sameAccount,
       ...(stored?.writeScope === undefined || writeResolved.source !== 'stored' ? {} : { writeScope: stored.writeScope }),
     }
-    /* 账号名只依赖读取槽: 只配好读取槽时也解析出来, 让界面能显示"哪个账号已就位".
-       只读面(如 wakatime_config 的 get)不需要账号名, 传 resolveAccount=false 可避免一次外呼 */
-    if (readResolved.secret === null || options.resolveAccount === false) return base
-    const username = await this.resolveUsername(stored)
+    if (readResolved.secret === null) return base
+    /* 只读面(如 wakatime_config 的 get)不做联网解析, 但已缓存的账号名仍要下发,
+       否则 Web 状态与 wakatime_status 会看不到已登录的账号 */
+    if (options.resolveAccount === false) {
+      const cached = this.cachedUsername(stored, readResolved)
+      return cached === undefined ? base : { ...base, username: cached }
+    }
+    const username = await this.resolveUsername(stored, readResolved)
     return username === undefined ? base : { ...base, username }
   }
 
@@ -493,23 +504,15 @@ export class AuthManagerImpl implements AuthManager {
 
   /* 读取并缓存配置;首次读取时由 config-manager 完成旧结构迁移 */
   private async config(): Promise<StoredConfig | null> {
-    /* 配置处于只读态(磁盘结构版本高于本插件支持版本): 内存里的旧凭证不再可信.
-       只清 config-manager 的基线不够 —— 本类另有一份缓存, 会在 refresh 返回 null 时保留,
-       结果进程继续用旧凭证把心跳推进一个用户可能已经切走的账号. 这里一并清空,
-       让状态面与推送闸门都按"未配置"处理(心跳留在队列, 恢复可识别结构后自动续传) */
-    if (this.configManager.isReadOnly()) {
-      this.stored = null
-      this.loaded = true
-      return null
-    }
     if (!this.loaded) {
       this.stored = await this.configManager.load()
       this.loaded = true
       return this.stored
     }
-    /* 后续读取:其它 profile 进程可能刚改过配置, 按 mtime 检查并并入内存 */
-    const refreshed = await this.configManager.refresh()
-    if (refreshed !== null) this.stored = refreshed
+    /* 读取认证头与状态查询前强制核对磁盘结构版本: 即使外部替换保持了 mtime 与大小,
+       也能在当次读到未来结构时立即进入只读, 不交出旧凭证缓存 */
+    const refreshed = await this.configManager.refreshState(true)
+    if (refreshed.changed) this.stored = refreshed.config
     return this.stored
   }
 
@@ -540,31 +543,58 @@ export class AuthManagerImpl implements AuthManager {
     return token
   }
 
+  /* 已缓存的展示用账号名: 只对来自落盘配置的读取槽有效(环境变量令牌不属于这份缓存) */
+  private cachedUsername(stored: StoredConfig | null, readResolved: ResolvedSlot): string | undefined {
+    if (readResolved.source !== 'stored') return undefined
+    const cached = typeof stored?.username === 'string' ? stored.username.trim() : ''
+    return cached && !isAnonymousPlaceholder(cached) ? cached : undefined
+  }
+
   /* 展示用账号名:缓存值可用时直接返回;缺失或仍是匿名占位时用读取槽重新解析并回写,
      解析失败返回 undefined(不展示匿名占位,也不阻塞状态查询) */
-  private async resolveUsername(stored: StoredConfig | null): Promise<string | undefined> {
-    const cached = typeof stored?.username === 'string' ? stored.username.trim() : ''
-    if (cached && !isAnonymousPlaceholder(cached)) return cached
-    if (this.profileFailureAt > 0 && Date.now() - this.profileFailureAt < USER_PROFILE_FAILURE_TTL_MS) return undefined
+  private async resolveUsername(stored: StoredConfig | null, readResolved: ResolvedSlot): Promise<string | undefined> {
+    const cached = this.cachedUsername(stored, readResolved)
+    if (cached !== undefined) return cached
+    const secret = readResolved.secret
+    if (secret === null) return undefined
+    /* 环境变量提供的读取槽不落盘(没有可回写的配置), 但账号名仍要能解析; 同令牌的结果在内存里记住 */
+    if (readResolved.source === 'env') {
+      /* 环境变量读取槽轮换时旧缓存/旧冷却必须失效, 否则会长期显示上一个账号名 */
+      if (this.envProfile !== undefined && this.envProfile.secret !== secret) {
+        this.envProfile = undefined
+        this.profileFailureAt = 0
+      }
+      if (this.envProfile?.secret === secret) return this.envProfile.username
+    }
+    if (this.envProfile === undefined && this.profileFailureAt > 0 && Date.now() - this.profileFailureAt < USER_PROFILE_FAILURE_TTL_MS) return undefined
     try {
-      const secret = await this.slotSecret('read')
-      if (secret === null || stored === null) return undefined
       const profile = await withTimeout(
         (signal) => this.fetchUserProfile(new OauthCredential(secret).authHeader(), signal),
         USER_PROFILE_STATUS_TIMEOUT_MS,
       )
-      if (profile.username !== undefined && profile.username !== cached) {
+      /* 成功但拿不到可用用户名(仍是匿名占位): 也记一次冷却, 否则每次状态查询都会外呼 */
+      this.profileFailureAt = profile.username === undefined ? Date.now() : 0
+      if (profile.username === undefined) return undefined
+      if (readResolved.source === 'env') {
+        this.envProfile = { secret, username: profile.username }
+        return profile.username
+      }
+      /* 回写前重读磁盘: 解析期间读取槽可能被换掉或清除(本进程或其它 profile 进程),
+         只有读取槽仍是解析时那一份才写缓存, 否则旧账号名会覆盖新账号的缓存 */
+      const latest = await this.config()
+      if (latest === null || !sameReadCredential(latest, stored)) return undefined
+      const latestName = typeof latest.username === 'string' ? latest.username.trim() : ''
+      if (profile.username !== latestName) {
         await this.saveQuietly({
-          ...stored,
+          ...latest,
           ...(profile.userId === undefined ? {} : { userId: profile.userId }),
           username: profile.username,
           accountUpdatedAt: Date.now(),
         })
       }
-      /* 成功但拿不到可用用户名(仍是匿名占位): 也记一次冷却, 否则每次状态查询都会外呼 */
-      this.profileFailureAt = profile.username === undefined ? Date.now() : 0
       return profile.username
     } catch {
+      this.envProfile = undefined
       this.profileFailureAt = Date.now()
       return undefined
     }
