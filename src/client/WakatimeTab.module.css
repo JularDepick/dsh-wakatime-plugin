@@ -175,6 +175,15 @@
   color: var(--dsw-alias-label-tertiary);
 }
 
+/* 上报记录加载失败: 文案与重试入口同排, 不伪装成空记录 */
+.logsStatus {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-bottom: 8px;
+}
+
 .ok {
   margin: 0;
   font: var(--dsw-font-xxs-12);
@@ -363,18 +372,28 @@
   white-space: normal;
 }
 
-/* 上报记录表格:固定布局,列宽由 colgroup 比例决定 */
-.logsTable {
-  table-layout: fixed;
+/* 表格横向滚动容器:窄宽度下保留可读列宽, 不让单元格内容被压成省略号 */
+.tableScroll {
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
 }
 
-/* 五列:时间 / 条数 / 结果 / 详情 / 操作,百分比合计 100 */
+/* 上报记录表格:固定布局,列宽由 colgroup 比例决定;
+   最小宽度保住时间、状态与重试按钮的完整宽度, 更窄的容器在 .tableScroll 内横向滚动 */
+.logsTable {
+  table-layout: fixed;
+  min-width: 520px;
+}
+
+/* 五列:时间 / 条数 / 结果 / 详情 / 操作,百分比合计 100;
+   时间列默认容下 25 字符时间串, 操作列容下「重试中…」按钮 */
 .logsTable col:nth-child(1) {
-  width: 26%;
+  width: 31%;
 }
 
 .logsTable col:nth-child(2) {
-  width: 12%;
+  width: 10%;
 }
 
 .logsTable col:nth-child(3) {
@@ -382,16 +401,35 @@
 }
 
 .logsTable col:nth-child(4) {
-  width: 40%;
+  width: 35%;
 }
 
-/* 操作列必须留出按钮宽度:固定表格布局下缺省宽度的列会被压成 0,重试按钮被裁掉 */
 .logsTable col:nth-child(5) {
-  width: 10%;
+  width: 12%;
+}
+
+/* 行内容可按需换行增高; 时间串在空格处拆成日期/时刻两行, 条数在数字与单位之间换行 */
+.logsTable td {
+  padding: 7px 8px;
+  vertical-align: middle;
+  white-space: normal;
+}
+
+.logsTable td[data-column='time'] {
+  font-variant-numeric: tabular-nums;
+}
+
+.logsTable td[data-column='count'] {
+  overflow-wrap: anywhere;
+}
+
+.logsTable td[data-column='result'] {
+  white-space: nowrap;
 }
 
 .logsTable td[data-column='action'] {
   padding: 0 6px;
+  white-space: nowrap;
 }
 
 /* 详情列内容较长(本批心跳的类别与项目/分支,失败行还带原因):允许换行而不是用省略号截断 */
@@ -424,6 +462,11 @@
   color: var(--dsw-alias-label-primary);
 }
 
+/* 因父级开关关闭而失效的字段: 标签随控件一起弱化, 但保留当前存储值 */
+.fieldDisabled .fieldLabel {
+  color: var(--dsw-alias-label-tertiary);
+}
+
 .row {
   display: flex;
   align-items: center;
@@ -444,6 +487,11 @@
 .input:focus-visible {
   outline: none;
   border-color: var(--dsw-alias-state-business-primary);
+}
+
+.input:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 /* 档位切换条(滑块式二选一):轨道等分若干档,滑块按档位索引平移
@@ -497,6 +545,11 @@
   outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 1px;
   border-radius: var(--dsw-radius-sm);
+}
+
+.segment:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 .input::placeholder {
@@ -746,57 +799,57 @@
    宿主拖动宽度手柄调整对话区域宽度时,内容列宽度变化会命中以下规则:
    优先保住数值列与状态列,信息列改为换行,列宽按可用宽度重新分配。 */
 
+@container wakatime-tab (max-width: 880px) {
+  /* 上报表: 给结果列和操作列留足状态文案与「重试中…」按钮宽度, 时间列可拆两行 */
+  .logsTable col:nth-child(1) {
+    width: 31%;
+  }
+
+  .logsTable col:nth-child(2) {
+    width: 12%;
+  }
+
+  .logsTable col:nth-child(3) {
+    width: 16%;
+  }
+
+  .logsTable col:nth-child(4) {
+    width: 24%;
+  }
+
+  .logsTable col:nth-child(5) {
+    width: 17%;
+  }
+}
+
+@container wakatime-tab (max-width: 800px) {
+  /* 战绩表: 数值列提前加宽并允许换行, 避免中等宽度下把大数截成省略号 */
+  .statsTable col:nth-child(1) {
+    width: 34%;
+  }
+
+  .statsTable col:nth-child(2) {
+    width: 33%;
+  }
+
+  .statsTable col:nth-child(3) {
+    width: 33%;
+  }
+
+  .statsTable td[data-column='value'] {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
 @container wakatime-tab (max-width: 640px) {
   .section {
     gap: 8px;
   }
 
-  /* 战绩表:略向说明列倾斜;上报表:略向时间列倾斜 */
-  .statsTable col:nth-child(1) {
-    width: 36%;
-  }
-
-  .statsTable col:nth-child(2) {
-    width: 28%;
-  }
-
-  .statsTable col:nth-child(3) {
-    width: 36%;
-  }
-
-  .logsTable col:nth-child(1) {
-    width: 24%;
-  }
-
-  .logsTable col:nth-child(2) {
-    width: 11%;
-  }
-
-  .logsTable col:nth-child(3) {
-    width: 11%;
-  }
-
-  .logsTable col:nth-child(4) {
-    width: 42%;
-  }
-
-  .logsTable col:nth-child(5) {
-    width: 12%;
-  }
-
-  /* 指标名与上报详情改为换行:窄宽度下宁可占两行,也不截断成无意义片段 */
+  /* 指标名改为换行:窄宽度下宁可占两行,也不截断成无意义片段 */
   .statsTable td[data-column='metric'] {
     white-space: normal;
-  }
-
-  .logsTable td {
-    height: auto;
-    padding: 7px 8px;
-    white-space: normal;
-  }
-
-  .logsTable td:nth-child(4) {
-    overflow-wrap: anywhere;
   }
 }
 
@@ -811,33 +864,6 @@
 
   .statsTable col:nth-child(3) {
     width: 30%;
-  }
-
-  /* 极窄宽度下把时间列让给详情与操作列,避免重试按钮被压掉 */
-  .logsTable col:nth-child(1) {
-    width: 22%;
-  }
-
-  .logsTable col:nth-child(2) {
-    width: 10%;
-  }
-
-  .logsTable col:nth-child(3) {
-    width: 10%;
-  }
-
-  .logsTable col:nth-child(4) {
-    width: 44%;
-  }
-
-  .logsTable col:nth-child(5) {
-    width: 14%;
-  }
-
-  /* 数值列在极窄宽度下也允许换行,避免「平均输出速度」的单位被省略号截断 */
-  .statsTable td[data-column='value'] {
-    white-space: normal;
-    overflow-wrap: anywhere;
   }
 
   /* 单元格留白收紧,给文字腾出宽度 */
@@ -871,6 +897,22 @@
   min-width: 0;
 }
 
+/* 上报总开关独占一行, 其下用缩进与左侧细线表达从属关系 */
+.configGroupWide {
+  grid-column: 1 / -1;
+}
+
+.configSubgrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px 28px;
+  align-items: start;
+  min-width: 0;
+  margin-left: 8px;
+  padding-left: 16px;
+  border-left: 0.5px solid var(--dsw-alias-border-l2);
+}
+
 .groupTitle {
   font-size: var(--dsw-font-xxs-12);
   font-weight: 600;
@@ -879,7 +921,8 @@
 }
 
 @container wakatime-tab (max-width: 560px) {
-  .configGrid {
+  .configGrid,
+  .configSubgrid {
     grid-template-columns: minmax(0, 1fr);
   }
 }

@@ -11,7 +11,7 @@ export type WakatimeKey =
   | 'tab.label'
   | 'status.configured'
   | 'status.notConfigured'
-  | 'status.account'
+  | 'status.reportingOff'
   | 'status.loggedInAs'
   | 'status.slotWrite'
   | 'status.slotRead'
@@ -36,9 +36,9 @@ export type WakatimeKey =
   | 'credential.placeholderOauth'
   | 'credential.slotWrite'
   | 'credential.slotRead'
-  | 'credential.hintSameAccount'
   | 'credential.updatedAt'
   | 'credential.replaced'
+  | 'credential.unchanged'
   | 'credential.clear'
   | 'credential.clearConfirm'
   | 'credential.clearFailed'
@@ -86,11 +86,14 @@ export type WakatimeKey =
   | 'cloud.errNoCredential'
   | 'cloud.errFailed'
   | 'cloud.errRejected'
-  | 'cloud.range'
+  | 'cloud.errTimeout'
+  | 'cloud.errCredentialChanged'
   | 'logs.title'
   | 'logs.expand'
   | 'logs.collapse'
   | 'logs.empty'
+  | 'logs.loading'
+  | 'logs.loadFailed'
   | 'logs.count'
   | 'logs.countOne'
   | 'logs.time'
@@ -138,17 +141,20 @@ export type WakatimeKey =
   | 'config.digitGroupingThousand'
   | 'config.digitGroupingMyriad'
   | 'config.saving'
-  | 'config.instantHint'
   | 'config.groupReporting'
+  | 'config.groupSchedule'
   | 'config.groupPayload'
   | 'config.groupDisplay'
   | 'config.groupDiagnostics'
   | 'config.saveFailed'
   | 'config.errReadonly'
   | 'config.invalidValue'
+  | 'config.numberInvalid'
+  | 'config.numberTooLarge'
   | 'action.refresh'
   | 'state.loading'
   | 'state.loadFailed'
+  | 'request.timeout'
 
 type WakatimeDict = Record<WakatimeKey, string>
 
@@ -156,7 +162,7 @@ export const zh: WakatimeDict = {
   'tab.label': 'WakaTime',
   'status.configured': '已配置双槽凭证',
   'status.notConfigured': '凭证未配置完整',
-  'status.account': '当前账号',
+  'status.reportingOff': '上报已关闭',
   'status.loggedInAs': '已登录: {name}',
   'status.slotWrite': '写入槽',
   'status.slotRead': '读取槽',
@@ -181,9 +187,9 @@ export const zh: WakatimeDict = {
   'credential.placeholderOauth': '粘贴 OAuth 访问令牌…',
   'credential.slotWrite': '写入槽: API Key(用于上报心跳)',
   'credential.slotRead': '读取槽: OAuth 令牌(用于账号与战绩)',
-  'credential.hintSameAccount': '两槽必须属于同一个 WakaTime 用户, 保存时会自动取证',
   'credential.updatedAt': '更新时间',
   'credential.replaced': '已更换凭证',
+  'credential.unchanged': '凭证与已保存的一致, 无需重复保存',
   'credential.clear': '清除凭证',
   'credential.clearConfirm': '确认清除?',
   'credential.clearFailed': '清除凭证失败, 请稍后重试',
@@ -231,11 +237,14 @@ export const zh: WakatimeDict = {
   'cloud.errNoCredential': '同步失败: 读取槽未配置 OAuth 令牌',
   'cloud.errFailed': '同步失败: 网络或服务端异常',
   'cloud.errRejected': '同步失败: 读取槽凭证被服务端拒绝',
-  'cloud.range': '近 7 天',
+  'cloud.errTimeout': '同步失败: 请求超时, 请稍后重试',
+  'cloud.errCredentialChanged': '同步结果已过期: 凭证已变更, 请重新同步',
   'logs.title': '上报记录',
   'logs.expand': '展开上报记录',
   'logs.collapse': '收起上报记录',
   'logs.empty': '暂无上报记录',
+  'logs.loading': '加载上报记录中…',
+  'logs.loadFailed': '加载上报记录失败',
   'logs.count': '条',
   'logs.countOne': '条',
   'logs.time': '时间',
@@ -283,24 +292,27 @@ export const zh: WakatimeDict = {
   'config.digitGroupingThousand': '千位',
   'config.digitGroupingMyriad': '万位',
   'config.saving': '保存中…',
-  'config.instantHint': '修改立即生效',
   'config.groupReporting': '上报',
+  'config.groupSchedule': '定时上报',
   'config.groupPayload': '上报字段',
   'config.groupDisplay': '展示',
   'config.groupDiagnostics': '诊断',
   'config.saveFailed': '保存失败',
   'config.errReadonly': '配置只读: 配置文件结构版本高于本插件支持版本, 暂不可修改',
   'config.invalidValue': '取值不合法',
+  'config.numberInvalid': '请输入不小于 1 的整数',
+  'config.numberTooLarge': '不能超过 {max}',
   'action.refresh': '刷新',
   'state.loading': '加载中…',
   'state.loadFailed': '加载状态失败, 请稍后重试',
+  'request.timeout': '请求超时, 请稍后重试',
 }
 
 export const en: WakatimeDict = {
   'tab.label': 'WakaTime',
   'status.configured': 'Both slots configured',
   'status.notConfigured': 'Credential setup incomplete',
-  'status.account': 'Current account',
+  'status.reportingOff': 'Reporting is off',
   'status.loggedInAs': 'Logged in as {name}',
   'status.slotWrite': 'Write slot',
   'status.slotRead': 'Read slot',
@@ -325,9 +337,9 @@ export const en: WakatimeDict = {
   'credential.placeholderOauth': 'Paste your OAuth access token…',
   'credential.slotWrite': 'Write slot: API key (used to report heartbeats)',
   'credential.slotRead': 'Read slot: OAuth token (used for account and stats)',
-  'credential.hintSameAccount': 'Both slots must belong to the same WakaTime user; saving verifies it automatically',
   'credential.updatedAt': 'Updated at',
   'credential.replaced': 'Credential replaced',
+  'credential.unchanged': 'Credential unchanged; nothing was saved',
   'credential.clear': 'Clear credentials',
   'credential.clearConfirm': 'Confirm clear?',
   'credential.clearFailed': 'Failed to clear the credentials, please retry',
@@ -375,11 +387,14 @@ export const en: WakatimeDict = {
   'cloud.errNoCredential': 'Sync failed: the read slot has no OAuth token',
   'cloud.errFailed': 'Sync failed: network or upstream error',
   'cloud.errRejected': 'Sync failed: the read slot credential was rejected',
-  'cloud.range': 'Last 7 days',
+  'cloud.errTimeout': 'Sync failed: request timed out, please retry',
+  'cloud.errCredentialChanged': 'Sync result is stale: credentials changed, please sync again',
   'logs.title': 'Report log',
   'logs.expand': 'Expand report log',
   'logs.collapse': 'Collapse report log',
   'logs.empty': 'No report records yet',
+  'logs.loading': 'Loading report log…',
+  'logs.loadFailed': 'Failed to load report log',
   'logs.count': 'items',
   'logs.countOne': 'item',
   'logs.time': 'Time',
@@ -427,15 +442,18 @@ export const en: WakatimeDict = {
   'config.digitGroupingThousand': 'Thousands',
   'config.digitGroupingMyriad': 'Ten thousands',
   'config.saving': 'Saving…',
-  'config.instantHint': 'Changes apply immediately',
   'config.groupReporting': 'Reporting',
+  'config.groupSchedule': 'Scheduled reporting',
   'config.groupPayload': 'Payload',
   'config.groupDisplay': 'Display',
   'config.groupDiagnostics': 'Diagnostics',
   'config.saveFailed': 'Save failed',
   'config.errReadonly': 'Config is read-only: the config file structure is newer than this plugin supports',
   'config.invalidValue': 'Invalid value',
+  'config.numberInvalid': 'Enter a whole number of at least 1',
+  'config.numberTooLarge': 'Must not exceed {max}',
   'action.refresh': 'Refresh',
   'state.loading': 'Loading…',
   'state.loadFailed': 'Failed to load status, please retry',
+  'request.timeout': 'Request timed out, please retry',
 }
